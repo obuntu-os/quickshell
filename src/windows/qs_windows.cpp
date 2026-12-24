@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QCursor>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -44,7 +45,9 @@
 #include <powrprof.h>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <memory>
+#include <thread>
 #endif
 
 namespace qswin {
@@ -53,11 +56,14 @@ namespace {
 
 QQmlEngine* g_activeEngine = nullptr;
 QTimer* g_trimTimer = nullptr;
+QTimer* g_periodicTrimTimer = nullptr;
 HyprlandSingleton* g_hyprInstance = nullptr;
 DesktopEntriesSingleton* g_desktopEntriesInstance = nullptr;
 QMutex g_iconCacheMutex;
 QHash<QString, QImage> g_iconCache;
 QHash<QString, QString> g_runningExeByAppId;
+QPoint g_desktopClickPos;
+qint64 g_desktopClickMs = 0;
 
 QList<IpcHandler*>& ipcRegistry() {
 	static QList<IpcHandler*> reg;
@@ -1132,6 +1138,13 @@ using FnBthFindDeviceClose = BOOL(WINAPI*)(HANDLE);
 // ============================================================================
 void setActiveQmlEngine(QQmlEngine* engine) {
 	g_activeEngine = engine;
+	if (engine && !g_periodicTrimTimer) {
+		g_periodicTrimTimer = new QTimer(engine);
+		QObject::connect(g_periodicTrimTimer, &QTimer::timeout, engine, []() {
+			performMemoryTrim();
+		});
+		g_periodicTrimTimer->start(60000);
+	}
 }
 
 void performMemoryTrim() {
@@ -1680,7 +1693,7 @@ void applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
 	if (diff) {
 		SystemParametersInfoW(SPI_SETWORKAREA, 0, &desired, SPIF_SENDCHANGE);
 	}
-	if (clampWindows && (topRes > 0 || botRes > 0)) {
+	if ((clampWindows || diff) && (topRes > 0 || botRes > 0)) {
 		ClampCtx ctx{ hMon, mi.rcMonitor, desired, GetCurrentProcessId() };
 		EnumWindows(clampOverlappingWindowProc, reinterpret_cast<LPARAM>(&ctx));
 	}
@@ -1691,11 +1704,19 @@ void ensureWorkAreaWatchdogRunning() {
 	if (!g_workAreaWatchdog) {
 		g_workAreaWatchdog = new QTimer(g_activeEngine);
 		QObject::connect(g_workAreaWatchdog, &QTimer::timeout, g_activeEngine, []() {
-			PanelWindow::ensureWorkAreasIntact();
+			// Lightweight check: only runs EnumWindows clamp if SPI_SETWORKAREA actually drifted
+			if (g_exclusiveBars.isEmpty()) return;
+			QSet<HMONITOR> mons;
+			for (const auto& e : g_exclusiveBars) {
+				if (e.monitor) mons.insert(e.monitor);
+			}
+			for (HMONITOR hMon : mons) {
+				applyOsWorkAreaForMonitor(hMon, false);
+			}
 		});
 	}
 	if (!g_exclusiveBars.isEmpty()) {
-		if (!g_workAreaWatchdog->isActive()) g_workAreaWatchdog->start(3000);
+		if (!g_workAreaWatchdog->isActive()) g_workAreaWatchdog->start(15000);
 	} else {
 		g_workAreaWatchdog->stop();
 	}
@@ -2163,6 +2184,15 @@ void PanelWindow::syncGeometry() {
 	if (!sc) return;
 	QRect sg = sc->geometry();
 
+	// DesktopMenu's bottom layer only anchors its PopupWindow; obuntu-win-shell --wallpaper owns desktop right-clicks.
+	// Keeping obuntu-desktop 1x1 avoids a permanent 1920x1080 D3D11 swapchain (~30 MB Private RAM) + fullscreen DWM layer!
+	if (m_layerNs == QStringLiteral("obuntu-desktop")) {
+		const QRect tiny(sg.left(), sg.top(), 1, 1);
+		if (geometry() != tiny) setGeometry(tiny);
+		applyWin32PanelFlags(false);
+		return;
+	}
+
 	// Every non-exclusive Normal-exclusion layer (QuickPanel, BarPanel, NotifyCenter, PopupDismiss catcher)
 	// lays out INSIDE the usable area below the 24px TopBar & above the 44px Dock — matching Wayland layer-shell!
 	if (m_exclusiveZone == 0 && m_exclusionMode == ExclusionMode::Normal && m_aboveWindows) {
@@ -2242,7 +2272,8 @@ void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (!hwnd) return;
-	const bool isBackdrop = (m_layerNs == QStringLiteral("obuntu-panel-backdrop"));
+	const bool isBackdrop = (m_layerNs == QStringLiteral("obuntu-panel-backdrop"))
+		|| (m_layerNs == QStringLiteral("obuntu-desktop"));
 	const bool clickThrough = isBackdrop || (m_mask != nullptr && m_mask->isEmptyMask());
 	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 	ex |= WS_EX_TOOLWINDOW;
@@ -2543,10 +2574,24 @@ void PopupWindow::reposition(bool activateIfGrab) {
 	const int h = qMax(1, m_implicitHeight);
 	int x = base.x();
 	int y = base.y();
+	if (auto* pw = qobject_cast<PanelWindow*>(m_anchor->window())) {
+		if (pw->layerNamespace() == QStringLiteral("obuntu-desktop")) {
+			const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+			if (g_desktopClickMs > 0 && (nowMs - g_desktopClickMs) < 1500) {
+				if (QScreen* cursorSc = QGuiApplication::screenAt(g_desktopClickPos)) sc = cursorSc;
+				x = g_desktopClickPos.x();
+				y = g_desktopClickPos.y();
+			} else if (sc) {
+				const QRect sg = sc->geometry();
+				x = sg.left() + (sg.width() - w) / 2;
+				y = sg.top() + (sg.height() - h) / 3;
+			}
+		}
+	}
 	if (sc) {
 		const QRect sg = sc->geometry();
 		x = qBound(sg.left() + 6, x, qMax(sg.left() + 6, sg.right() - w - 5));
-		y = qBound(sg.top() + 4, y, qMax(sg.top() + 4, sg.bottom() - h - 5));
+		y = qBound(sg.top() + 26, y, qMax(sg.top() + 26, sg.bottom() - h - 46));
 	}
 	setGeometry(x, y, w, h);
 #ifdef _WIN32
@@ -2749,7 +2794,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 				emitStdoutBytes(nowLocked ? QByteArray("locked\n") : QByteArray("unlocked\n"), false);
 			}
 		});
-		m_builtinTimer->start(3000);
+		m_builtinTimer->start(6000);
 		emit started();
 		return true;
 	}
@@ -2895,6 +2940,131 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 			f.write("\n");
 		}
 		finishBuiltinImmediate(QByteArray());
+		return true;
+	}
+
+	// 12b. Native in-process atomic file writer for LauncherActions.qml (launcher-recent.json & launcher-favourites.json)
+	if (first == QStringLiteral("sh") && m_command.size() >= 6 && m_command[1] == QStringLiteral("-c")
+	    && m_command[2].contains(QStringLiteral("dirname")) && m_command[3] == QStringLiteral("_")) {
+		const QString dst = translateLinuxPath(m_command[4]);
+		const QString payload = m_command[5];
+		if (!dst.isEmpty()) {
+			QDir().mkpath(QFileInfo(dst).absolutePath());
+			QFile f(dst);
+			if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+				f.write(payload.toUtf8());
+			}
+		}
+		finishBuiltinImmediate(QByteArray());
+		return true;
+	}
+
+	// 12c. Native non-blocking Win32 FindFirstFileExW file search for MenuOverlay.qml (`fdfind` / `find "$HOME"`)
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && m_command.size() >= 5 && m_command[2].contains(QStringLiteral("fdfind"))) {
+		const QString termLower = m_command.last().trimmed().toLower();
+		const int maxResults = m_command[2].contains(QStringLiteral("max-results 5")) ? 5 : 12;
+		const int maxDepth = (maxResults <= 5) ? 4 : 5;
+		if (termLower.size() < 2) {
+			finishBuiltinImmediate(QByteArray());
+			return true;
+		}
+		const QString homeDir = qEnvironmentVariable("USERPROFILE");
+		QPointer<QsProcess> self(this);
+		emit started();
+		std::thread([self, homeDir, termLower, maxResults, maxDepth]() {
+			QByteArray out;
+			int found = 0;
+			const ULONGLONG deadline = GetTickCount64() + 140ULL;
+			auto shouldSkip = [](const QString& nameLow) -> bool {
+				return nameLow.startsWith(QLatin1Char('.'))
+					|| nameLow == QStringLiteral("appdata")
+					|| nameLow == QStringLiteral("node_modules")
+					|| nameLow == QStringLiteral("target")
+					|| nameLow == QStringLiteral("__pycache__")
+					|| nameLow == QStringLiteral("$recycle.bin")
+					|| nameLow == QStringLiteral("windows")
+					|| nameLow == QStringLiteral("scoop");
+			};
+			std::deque<QPair<QString, int>> q;
+			if (!homeDir.isEmpty()) {
+				// Prioritize common user folders first so Desktop/Documents/Downloads hit in <5 ms
+				const QStringList priority = {
+					QStringLiteral("Desktop"), QStringLiteral("Documents"),
+					QStringLiteral("Downloads"), QStringLiteral("Pictures"), QStringLiteral("Projects")
+				};
+				QSet<QString> queued;
+				for (const QString& sub : priority) {
+					const QString p = homeDir + QLatin1Char('\\') + sub;
+					if (QDir(p).exists()) {
+						q.push_back({ p, 1 });
+						queued.insert(sub.toLower());
+					}
+				}
+				// Scan root entries of USERPROFILE first
+				WIN32_FIND_DATAW fd{};
+				std::wstring pat = (homeDir + QStringLiteral("\\*")).toStdWString();
+				HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+				if (hf != INVALID_HANDLE_VALUE) {
+					do {
+						const QString name = QString::fromWCharArray(fd.cFileName);
+						if (name == QStringLiteral(".") || name == QStringLiteral("..")) continue;
+						const QString low = name.toLower();
+						const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+						const bool isLink = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+						if (isDir && (shouldSkip(low) || isLink)) continue;
+						const QString full = homeDir + QLatin1Char('\\') + name;
+						if (low.contains(termLower)) {
+							QString unixStyle = full;
+							unixStyle.replace(QLatin1Char('\\'), QLatin1Char('/'));
+							if (isDir) unixStyle.append(QLatin1Char('/'));
+							out.append(unixStyle.toUtf8()).append('\n');
+							if (++found >= maxResults) break;
+						}
+						if (isDir && !queued.contains(low)) {
+							q.push_back({ full, 1 });
+						}
+					} while (FindNextFileW(hf, &fd));
+					FindClose(hf);
+				}
+				while (!q.empty() && found < maxResults && GetTickCount64() < deadline) {
+					const auto cur = q.front();
+					q.pop_front();
+					if (cur.second > maxDepth) continue;
+					std::wstring wpat = (cur.first + QStringLiteral("\\*")).toStdWString();
+					WIN32_FIND_DATAW cfd{};
+					HANDLE ch = FindFirstFileExW(wpat.c_str(), FindExInfoBasic, &cfd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+					if (ch == INVALID_HANDLE_VALUE) continue;
+					do {
+						const QString name = QString::fromWCharArray(cfd.cFileName);
+						if (name == QStringLiteral(".") || name == QStringLiteral("..")) continue;
+						const QString low = name.toLower();
+						const bool isDir = (cfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+						const bool isLink = (cfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+						if (isDir && (shouldSkip(low) || isLink)) continue;
+						const QString full = cur.first + QLatin1Char('\\') + name;
+						if (low.contains(termLower)) {
+							QString unixStyle = full;
+							unixStyle.replace(QLatin1Char('\\'), QLatin1Char('/'));
+							if (isDir) unixStyle.append(QLatin1Char('/'));
+							out.append(unixStyle.toUtf8()).append('\n');
+							if (++found >= maxResults) break;
+						}
+						if (isDir && cur.second < maxDepth) {
+							q.push_back({ full, cur.second + 1 });
+						}
+					} while (FindNextFileW(ch, &cfd) && GetTickCount64() < deadline);
+					FindClose(ch);
+				}
+			}
+			QMetaObject::invokeMethod(qGuiApp, [self, out]() {
+				if (!self || !self->running()) return;
+				self->emitStdoutBytes(out, true);
+				self->m_running = false;
+				emit self->runningChanged();
+				emit self->exited(0, 0);
+			}, Qt::QueuedConnection);
+		}).detach();
 		return true;
 	}
 
@@ -3446,7 +3616,42 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 		return;
 	}
 
-	// Instant in-process overlay opens for AI Hub & Voice Profiles
+	// Instant in-process overlay opens for Launcher, AppGrid, AI Hub & Voice Profiles
+	if (list.first() == QStringLiteral("obuntu-menu")) {
+		const QString sub = list.value(1).trimmed().toLower();
+		if (sub == QStringLiteral("grid")) {
+			QTimer::singleShot(0, qGuiApp, []() {
+				bool ok = false;
+				IpcHandler::invokeTarget(QStringLiteral("appgrid"), QStringLiteral("open"), {}, &ok);
+			});
+			return;
+		}
+		if (sub.isEmpty() || sub == QStringLiteral("root") || sub == QStringLiteral("apps")
+		    || sub == QStringLiteral("setup") || sub == QStringLiteral("settings")
+		    || sub == QStringLiteral("trigger.capture") || sub == QStringLiteral("apps.get")) {
+			const QString menuId = (sub.isEmpty() || sub == QStringLiteral("setup") || sub == QStringLiteral("settings"))
+				? QStringLiteral("root") : sub;
+			QTimer::singleShot(0, qGuiApp, [menuId]() {
+				bool ok = false;
+				IpcHandler::invokeTarget(QStringLiteral("launcher"), QStringLiteral("open"), { menuId }, &ok);
+			});
+			return;
+		}
+		if (sub == QStringLiteral("system") || sub == QStringLiteral("power")) {
+			QTimer::singleShot(0, qGuiApp, []() {
+				bool ok = false;
+				IpcHandler::invokeTarget(QStringLiteral("panel"), QStringLiteral("toggle"), { QStringLiteral("session") }, &ok);
+			});
+			return;
+		}
+	}
+	if (list.first() == QStringLiteral("obuntu-open") && list.value(1) == QStringLiteral("--choose") && list.size() >= 3) {
+#ifdef _WIN32
+		const QString native = QDir::toNativeSeparators(translateLinuxPath(list[2]));
+		startDetachedNoWindow(QStringLiteral("rundll32.exe"), { QStringLiteral("shell32.dll,OpenAs_RunDLL"), native });
+		return;
+#endif
+	}
 	if (list.first() == QStringLiteral("obuntu-voice-profiles")) {
 		QTimer::singleShot(0, qGuiApp, []() {
 			bool ok = false;
@@ -3633,7 +3838,7 @@ HyprlandSingleton::HyprlandSingleton(QObject* parent)
 	m_monitors->setValues({ QVariant::fromValue(m_monitor) });
 
 	connect(&m_poll, &QTimer::timeout, this, &HyprlandSingleton::pollWm);
-	m_poll.start(750);
+	m_poll.start(1250);
 	QTimer::singleShot(50, this, &HyprlandSingleton::pollWm);
 }
 
@@ -3849,6 +4054,13 @@ void DesktopEntry::execute() const {
 	if (m_target.startsWith(QStringLiteral("obuntu-"))) {
 		QStringList parts = QProcess::splitCommand(m_target);
 		if (!parts.isEmpty()) {
+			if (parts.first() == QStringLiteral("obuntu-menu") && parts.value(1) == QStringLiteral("grid")) {
+				QTimer::singleShot(0, qGuiApp, []() {
+					bool ok = false;
+					IpcHandler::invokeTarget(QStringLiteral("appgrid"), QStringLiteral("open"), {}, &ok);
+				});
+				return;
+			}
 			QStringList args = parts.mid(1);
 			QString prog = resolveWindowsCommand(parts.first(), args);
 			startDetachedNoWindow(prog, args);
@@ -3856,8 +4068,16 @@ void DesktopEntry::execute() const {
 		}
 	}
 #ifdef _WIN32
-	std::wstring wtarget = m_target.toStdWString();
-	ShellExecuteW(nullptr, L"open", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	// Support both direct paths/URIs ("C:\...\app.lnk", "ms-settings:") and commands with args ("control.exe /name Microsoft.WindowsFirewall")
+	if (QFileInfo::exists(m_target) || !m_target.contains(QLatin1Char(' '))) {
+		std::wstring wtarget = m_target.toStdWString();
+		ShellExecuteW(nullptr, L"open", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	} else {
+		const int sp = m_target.indexOf(QLatin1Char(' '));
+		const std::wstring wfile = m_target.left(sp).toStdWString();
+		const std::wstring wargs = m_target.mid(sp + 1).trimmed().toStdWString();
+		ShellExecuteW(nullptr, L"open", wfile.c_str(), wargs.c_str(), nullptr, SW_SHOWNORMAL);
+	}
 #endif
 }
 
@@ -3927,9 +4147,36 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 	addEntry(QStringLiteral("obuntu-terminal"), QStringLiteral("Terminal"), QStringLiteral("obuntu-launch terminal"), { QStringLiteral("System") }, QStringLiteral("WindowsTerminal"), QStringLiteral("Obuntu Terminal"), termIcon);
 	addEntry(QStringLiteral("flea"), QStringLiteral("Files (Flea)"), QStringLiteral("obuntu-launch files"), { QStringLiteral("System") }, QStringLiteral("flea-gui"), QStringLiteral("GPUI Native File Manager"), fleaIcon);
 	addEntry(QStringLiteral("zen"), QStringLiteral("Browser"), QStringLiteral("obuntu-launch browser"), { QStringLiteral("Network") }, QStringLiteral("zen"), QStringLiteral("Preferred Web Browser"), browserIcon);
+	addEntry(QStringLiteral("obuntu-appcenter"), QStringLiteral("App Center"), QStringLiteral("obuntu-menu grid"), { QStringLiteral("System") }, QStringLiteral("quickshell"), QStringLiteral("All Installed Apps & App Store"), qsExeIcon);
 	addEntry(QStringLiteral("obuntu-security"), QStringLiteral("Security Center"), QStringLiteral("obuntu-security center open overview"), { QStringLiteral("Settings") }, QStringLiteral("quickshell"), QStringLiteral("Obuntu CE+ Security & Privacy"), qsExeIcon);
 	addEntry(QStringLiteral("obuntu-ai"), QStringLiteral("Obuntu AI Hub"), QStringLiteral("obuntu-ai panel"), { QStringLiteral("Development") }, QStringLiteral("dev.obuntu.ai"), QStringLiteral("AI Providers, Models & Routing"), qsExeIcon);
 	addEntry(QStringLiteral("obuntu-monitor"), QStringLiteral("System Monitor"), QStringLiteral("obuntu-launch terminal --float btop"), { QStringLiteral("System") }, QStringLiteral("btop4win"), QStringLiteral("CPU, Memory & Processes"), monIcon);
+
+	// Essential Windows System & Admin Tools (always accessible via Super+Space & App Center -> System)
+	const QString controlExe = sys32 + QStringLiteral("\\control.exe");
+	const QString mmcExe = sys32 + QStringLiteral("\\mmc.exe");
+	const QString taskmgrExe = sys32 + QStringLiteral("\\Taskmgr.exe");
+	const QString regeditExe = qEnvironmentVariable("SystemRoot") + QStringLiteral("\\regedit.exe");
+	const QString secHealthExe = firstExisting({
+		sys32 + QStringLiteral("\\SecurityHealthSystray.exe"),
+		controlExe
+	});
+	addEntry(QStringLiteral("win-control-panel"), QStringLiteral("Control Panel"), controlExe, { QStringLiteral("Settings"), QStringLiteral("System") }, QStringLiteral("control"), QStringLiteral("Classic Windows Control Panel"), controlExe);
+	addEntry(QStringLiteral("win-firewall"), QStringLiteral("Windows Defender Firewall"), QStringLiteral("wf.msc"), { QStringLiteral("Security"), QStringLiteral("Settings") }, QStringLiteral("mmc"), QStringLiteral("Advanced Windows Firewall Rules & Profiles"), mmcExe);
+	addEntry(QStringLiteral("win-firewall-cpl"), QStringLiteral("Firewall Settings"), QStringLiteral("control.exe /name Microsoft.WindowsFirewall"), { QStringLiteral("Security"), QStringLiteral("Settings") }, QStringLiteral("control"), QStringLiteral("Windows Defender Firewall Control Panel"), controlExe);
+	addEntry(QStringLiteral("win-settings"), QStringLiteral("Windows Settings"), QStringLiteral("ms-settings:"), { QStringLiteral("Settings"), QStringLiteral("System") }, QStringLiteral("SystemSettings"), QStringLiteral("Windows System Settings"), controlExe);
+	addEntry(QStringLiteral("win-security"), QStringLiteral("Windows Security"), QStringLiteral("windowsdefender:"), { QStringLiteral("Security"), QStringLiteral("Settings") }, QStringLiteral("SecHealthUI"), QStringLiteral("Windows Defender Antivirus, Firewall & Device Security"), secHealthExe);
+	addEntry(QStringLiteral("win-taskmgr"), QStringLiteral("Task Manager"), taskmgrExe, { QStringLiteral("System"), QStringLiteral("Monitor") }, QStringLiteral("Taskmgr"), QStringLiteral("Windows Task Manager & Startup Apps"), taskmgrExe);
+	addEntry(QStringLiteral("win-devmgmt"), QStringLiteral("Device Manager"), QStringLiteral("devmgmt.msc"), { QStringLiteral("System"), QStringLiteral("Settings") }, QStringLiteral("mmc"), QStringLiteral("Hardware Devices & Drivers"), mmcExe);
+	addEntry(QStringLiteral("win-services"), QStringLiteral("Services"), QStringLiteral("services.msc"), { QStringLiteral("System") }, QStringLiteral("mmc"), QStringLiteral("Windows System Services"), mmcExe);
+	addEntry(QStringLiteral("win-ncpa"), QStringLiteral("Network Connections"), QStringLiteral("ncpa.cpl"), { QStringLiteral("Network"), QStringLiteral("Settings") }, QStringLiteral("control"), QStringLiteral("Network Adapters & DNS Settings"), controlExe);
+	addEntry(QStringLiteral("win-diskmgmt"), QStringLiteral("Disk Management"), QStringLiteral("diskmgmt.msc"), { QStringLiteral("System") }, QStringLiteral("mmc"), QStringLiteral("Disks, Partitions & Volumes"), mmcExe);
+	addEntry(QStringLiteral("win-appwiz"), QStringLiteral("Programs and Features"), QStringLiteral("appwiz.cpl"), { QStringLiteral("Settings"), QStringLiteral("System") }, QStringLiteral("control"), QStringLiteral("Uninstall or Change Windows Programs"), controlExe);
+	addEntry(QStringLiteral("win-mmsys"), QStringLiteral("Sound Control Panel"), QStringLiteral("mmsys.cpl"), { QStringLiteral("Settings") }, QStringLiteral("control"), QStringLiteral("Classic Windows Audio Devices"), controlExe);
+	addEntry(QStringLiteral("win-sysdm"), QStringLiteral("System Properties"), QStringLiteral("sysdm.cpl"), { QStringLiteral("System"), QStringLiteral("Settings") }, QStringLiteral("control"), QStringLiteral("Environment Variables, Performance & Computer Name"), controlExe);
+	addEntry(QStringLiteral("win-eventvwr"), QStringLiteral("Event Viewer"), QStringLiteral("eventvwr.msc"), { QStringLiteral("System") }, QStringLiteral("mmc"), QStringLiteral("Windows System & Application Event Logs"), mmcExe);
+	addEntry(QStringLiteral("win-regedit"), QStringLiteral("Registry Editor"), regeditExe, { QStringLiteral("System") }, QStringLiteral("regedit"), QStringLiteral("Windows Registry Editor"), regeditExe);
+	addEntry(QStringLiteral("win-update"), QStringLiteral("Windows Update"), QStringLiteral("ms-settings:windowsupdate"), { QStringLiteral("Settings"), QStringLiteral("Security") }, QStringLiteral("SystemSettings"), QStringLiteral("Check & Manage Windows Security Updates"), controlExe);
 
 	// Scan Windows Start Menu shortcuts (.lnk) and resolve real target exe -> startupClass + icon
 	const QStringList roots = {
@@ -4124,7 +4371,7 @@ PipewireSingleton::PipewireSingleton(QObject* parent)
 		}
 #endif
 	});
-	m_refreshTimer.start(5000);
+	m_refreshTimer.start(12000);
 }
 
 void PipewireSingleton::refresh() {
@@ -4386,6 +4633,14 @@ void QsIpcServer::start(const QString& pipeName) {
 				QString fn = doc.value(QStringLiteral("fn")).toString();
 				QStringList args;
 				for (const auto& a : doc.value(QStringLiteral("args")).toArray()) args.append(a.toString());
+				if (target == QStringLiteral("shell") && fn == QStringLiteral("desktopMenu")) {
+					if (args.contains(QStringLiteral("cursor"))) {
+						g_desktopClickPos = QCursor::pos();
+						g_desktopClickMs = QDateTime::currentMSecsSinceEpoch();
+					} else {
+						g_desktopClickMs = 0;
+					}
+				}
 				bool ok = false;
 				QVariant res = IpcHandler::invokeTarget(target, fn, args, &ok);
 				QJsonObject out;
