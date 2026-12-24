@@ -12,7 +12,10 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QMetaMethod>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPainter>
+#include <QPointer>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QRegularExpression>
@@ -20,6 +23,7 @@
 #include <QStandardPaths>
 #include <QTimeZone>
 #include <QUrl>
+#include <cmath>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -27,6 +31,8 @@
 #include <objbase.h>
 #include <propsys.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
@@ -47,6 +53,10 @@ namespace {
 QQmlEngine* g_activeEngine = nullptr;
 QTimer* g_trimTimer = nullptr;
 HyprlandSingleton* g_hyprInstance = nullptr;
+DesktopEntriesSingleton* g_desktopEntriesInstance = nullptr;
+QMutex g_iconCacheMutex;
+QHash<QString, QImage> g_iconCache;
+QHash<QString, QString> g_runningExeByAppId;
 
 QList<IpcHandler*>& ipcRegistry() {
 	static QList<IpcHandler*> reg;
@@ -207,11 +217,19 @@ QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
 			return c;
 		}
 	}
+	// Never let unresolved Linux `bash -c` / `sh -c` fall through to WSL C:\Windows\System32\bash.exe!
+	if ((effectiveCmd == QStringLiteral("bash") || effectiveCmd == QStringLiteral("sh"))
+	    && effectiveArgs.size() >= 2
+	    && (effectiveArgs[0] == QStringLiteral("-c") || effectiveArgs[0] == QStringLiteral("-lc"))) {
+		args = {};
+		return QString();
+	}
 	args = effectiveArgs;
 	return effectiveCmd;
 }
 
 void startDetachedNoWindow(const QString& prog, const QStringList& args) {
+	if (prog.isEmpty()) return;
 	QProcess p;
 	p.setProgram(prog);
 	p.setArguments(args);
@@ -224,11 +242,332 @@ void startDetachedNoWindow(const QString& prog, const QStringList& args) {
 }
 
 #ifdef _WIN32
-// Manually defined PKEY_Device_FriendlyName to avoid INITGUID linker conflicts
+// Manually defined GUIDs / PROPERTYKEY to avoid INITGUID linker conflicts
 static const PROPERTYKEY kPkeyDeviceFriendlyName = {
 	{ 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
 	14
 };
+static const GUID kGuidVideoSubgroup = {
+	0x7516b95f, 0xf776, 0x4464, { 0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99 }
+};
+static const GUID kGuidVideoBrightness = {
+	0xaded5e82, 0xb909, 0x4619, { 0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb }
+};
+
+struct WinDisplayBrightness {
+	UCHAR ucDisplayPolicy;
+	UCHAR ucACBrightness;
+	UCHAR ucDCBrightness;
+};
+
+int queryWindowsBrightnessPct() {
+	HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                          nullptr, OPEN_EXISTING, 0, nullptr);
+	if (hLcd != INVALID_HANDLE_VALUE) {
+		WinDisplayBrightness db{};
+		DWORD ret = 0;
+		const BOOL ok = DeviceIoControl(hLcd, 0x00230498 /* IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS */,
+		                                nullptr, 0, &db, sizeof(db), &ret, nullptr);
+		CloseHandle(hLcd);
+		if (ok) {
+			SYSTEM_POWER_STATUS sps{};
+			const bool onAc = GetSystemPowerStatus(&sps) && sps.ACLineStatus == 1;
+			return qBound(0, static_cast<int>(onAc ? db.ucACBrightness : db.ucDCBrightness), 100);
+		}
+	}
+	GUID* activeScheme = nullptr;
+	if (PowerGetActiveScheme(nullptr, &activeScheme) == ERROR_SUCCESS && activeScheme) {
+		SYSTEM_POWER_STATUS sps{};
+		const bool onAc = GetSystemPowerStatus(&sps) && sps.ACLineStatus == 1;
+		DWORD val = 0;
+		const DWORD rc = onAc
+			? PowerReadACValueIndex(nullptr, activeScheme, &kGuidVideoSubgroup, &kGuidVideoBrightness, &val)
+			: PowerReadDCValueIndex(nullptr, activeScheme, &kGuidVideoSubgroup, &kGuidVideoBrightness, &val);
+		LocalFree(activeScheme);
+		if (rc == ERROR_SUCCESS && val <= 100) {
+			return static_cast<int>(val);
+		}
+	}
+	return -1;
+}
+
+void setWindowsBrightnessPct(int pct) {
+	const int clamped = qBound(5, pct, 100);
+	HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                          nullptr, OPEN_EXISTING, 0, nullptr);
+	if (hLcd != INVALID_HANDLE_VALUE) {
+		WinDisplayBrightness db{};
+		db.ucDisplayPolicy = 3; // AC | DC
+		db.ucACBrightness = static_cast<UCHAR>(clamped);
+		db.ucDCBrightness = static_cast<UCHAR>(clamped);
+		DWORD ret = 0;
+		DeviceIoControl(hLcd, 0x0023049c /* IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS */,
+		                &db, sizeof(db), nullptr, 0, &ret, nullptr);
+		CloseHandle(hLcd);
+	}
+	GUID* activeScheme = nullptr;
+	if (PowerGetActiveScheme(nullptr, &activeScheme) == ERROR_SUCCESS && activeScheme) {
+		PowerWriteACValueIndex(nullptr, activeScheme, &kGuidVideoSubgroup, &kGuidVideoBrightness, static_cast<DWORD>(clamped));
+		PowerWriteDCValueIndex(nullptr, activeScheme, &kGuidVideoSubgroup, &kGuidVideoBrightness, static_cast<DWORD>(clamped));
+		PowerSetActiveScheme(nullptr, activeScheme);
+		LocalFree(activeScheme);
+	}
+}
+
+QString escapeNmcliTerse(const QString& s) {
+	QString out = s;
+	out.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+	out.replace(QLatin1Char(':'), QStringLiteral("\\:"));
+	return out;
+}
+
+QByteArray buildWinNmcliDevices(bool withState) {
+	QByteArray out;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				const auto& info = pIfList->InterfaceInfo[i];
+				const QString dev = QStringLiteral("wlan%1").arg(i);
+				if (!withState) {
+					out.append((dev + QStringLiteral(":wifi\n")).toUtf8());
+				} else {
+					const bool conn = (info.isState == wlan_interface_state_connected);
+					out.append(QStringLiteral("%1:wifi:%2:%3\n")
+					               .arg(dev, conn ? QStringLiteral("connected") : QStringLiteral("disconnected"),
+					                    conn ? QStringLiteral("Wi-Fi") : QString())
+					               .toUtf8());
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return out;
+}
+
+QByteArray buildWinNmcliWifiRadio() {
+	bool enabled = false;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				DWORD dataSize = 0;
+				PWLAN_RADIO_STATE pRadio = nullptr;
+				WLAN_OPCODE_VALUE_TYPE opType = wlan_opcode_value_type_invalid;
+				if (WlanQueryInterface(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid,
+				                       wlan_intf_opcode_radio_state, nullptr, &dataSize,
+				                       reinterpret_cast<PVOID*>(&pRadio), &opType) == ERROR_SUCCESS && pRadio) {
+					for (DWORD r = 0; r < pRadio->dwNumberOfPhys; ++r) {
+						if (pRadio->PhyRadioState[r].dot11SoftwareRadioState == dot11_radio_state_on
+						    && pRadio->PhyRadioState[r].dot11HardwareRadioState == dot11_radio_state_on) {
+							enabled = true;
+							break;
+						}
+					}
+					WlanFreeMemory(pRadio);
+				} else if (pIfList->InterfaceInfo[i].isState != wlan_interface_state_not_ready) {
+					enabled = true;
+				}
+				if (enabled) break;
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return enabled ? QByteArray("enabled\n") : QByteArray("disabled\n");
+}
+
+QByteArray buildWinNmcliSavedProfiles() {
+	QStringList ssids;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				PWLAN_PROFILE_INFO_LIST pProfiles = nullptr;
+				if (WlanGetProfileList(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid, nullptr, &pProfiles) == ERROR_SUCCESS && pProfiles) {
+					for (DWORD p = 0; p < pProfiles->dwNumberOfItems; ++p) {
+						const QString name = QString::fromWCharArray(pProfiles->ProfileInfo[p].strProfileName).trimmed();
+						if (!name.isEmpty() && !ssids.contains(name)) ssids.append(name);
+					}
+					WlanFreeMemory(pProfiles);
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return (ssids.join(QLatin1Char('\n')) + (ssids.isEmpty() ? QString() : QStringLiteral("\n"))).toUtf8();
+}
+
+QByteArray buildWinNmcliWifiList() {
+	QByteArray out;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				PWLAN_AVAILABLE_NETWORK_LIST pNetList = nullptr;
+				if (WlanGetAvailableNetworkList(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid,
+				                                WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+				                                nullptr, &pNetList) == ERROR_SUCCESS && pNetList) {
+					for (DWORD n = 0; n < pNetList->dwNumberOfItems; ++n) {
+						const auto& net = pNetList->Network[n];
+						if (net.dot11Ssid.uSSIDLength == 0 || net.dot11Ssid.uSSIDLength > DOT11_SSID_MAX_LENGTH) continue;
+						const QString ssid = QString::fromUtf8(reinterpret_cast<const char*>(net.dot11Ssid.ucSSID),
+						                                       static_cast<int>(net.dot11Ssid.uSSIDLength)).trimmed();
+						if (ssid.isEmpty()) continue;
+						const bool connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
+						const int sig = qBound(0, static_cast<int>(net.wlanSignalQuality), 100);
+						const QString sec = net.bSecurityEnabled ? QStringLiteral("WPA2") : QStringLiteral("--");
+						out.append(QStringLiteral("%1:%2:%3:%4\n")
+						               .arg(connected ? QStringLiteral("*") : QStringLiteral(" "),
+						                    escapeNmcliTerse(ssid))
+						               .arg(sig)
+						               .arg(sec)
+						               .toUtf8());
+					}
+					WlanFreeMemory(pNetList);
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return out;
+}
+
+bool setWinWifiRadio(bool enable) {
+	bool ok = false;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				WLAN_PHY_RADIO_STATE phy{};
+				phy.dwPhyIndex = 0;
+				phy.dot11SoftwareRadioState = enable ? dot11_radio_state_on : dot11_radio_state_off;
+				if (WlanSetInterface(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid,
+				                     wlan_intf_opcode_radio_state, sizeof(phy), &phy, nullptr) == ERROR_SUCCESS) {
+					ok = true;
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return ok;
+}
+
+bool disconnectWinWifi() {
+	bool ok = false;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				if (WlanDisconnect(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid, nullptr) == ERROR_SUCCESS) {
+					ok = true;
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return ok;
+}
+
+QString resolveShortcutTargetExe(const QString& lnkPath) {
+	QString resolved;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	IShellLinkW* psl = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+	                               IID_PPV_ARGS(&psl))) && psl) {
+		IPersistFile* ppf = nullptr;
+		if (SUCCEEDED(psl->QueryInterface(IID_PPV_ARGS(&ppf))) && ppf) {
+			std::wstring wlnk = QDir::toNativeSeparators(lnkPath).toStdWString();
+			if (SUCCEEDED(ppf->Load(wlnk.c_str(), STGM_READ))) {
+				wchar_t target[MAX_PATH] = {};
+				if (SUCCEEDED(psl->GetPath(target, MAX_PATH, nullptr, 0)) && target[0] != L'\0') {
+					resolved = QString::fromWCharArray(target);
+				}
+			}
+			ppf->Release();
+		}
+		psl->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return resolved;
+}
+
+QImage hbitmapToQImage(HBITMAP hBmp) {
+	if (!hBmp) return {};
+	BITMAP bm{};
+	if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return {};
+	const int w = bm.bmWidth;
+	const int h = bm.bmHeight;
+	QImage img(w, h, QImage::Format_ARGB32);
+	BITMAPINFO bmi{};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = w;
+	bmi.bmiHeader.biHeight = -h;
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+	HDC hdc = GetDC(nullptr);
+	if (!hdc) return {};
+	const int lines = GetDIBits(hdc, hBmp, 0, static_cast<UINT>(h), img.bits(), &bmi, DIB_RGB_COLORS);
+	ReleaseDC(nullptr, hdc);
+	if (lines == 0) return {};
+	return img;
+}
+
+bool imageHasNonZeroAlpha(const QImage& img) {
+	const int total = img.width() * img.height();
+	const auto* px = reinterpret_cast<const quint32*>(img.constBits());
+	for (int i = 0; i < total; ++i) {
+		if ((px[i] & 0xFF000000u) != 0) return true;
+	}
+	return false;
+}
+
+QImage hiconToQImage(HICON hIcon) {
+	if (!hIcon) return {};
+	ICONINFO ii{};
+	if (!GetIconInfo(hIcon, &ii)) return {};
+	QImage colorImg = ii.hbmColor ? hbitmapToQImage(ii.hbmColor) : QImage();
+	if (!colorImg.isNull() && !imageHasNonZeroAlpha(colorImg) && ii.hbmMask) {
+		QImage maskImg = hbitmapToQImage(ii.hbmMask);
+		if (maskImg.size() == colorImg.size()) {
+			const int total = colorImg.width() * colorImg.height();
+			auto* dst = reinterpret_cast<quint32*>(colorImg.bits());
+			const auto* msk = reinterpret_cast<const quint32*>(maskImg.constBits());
+			for (int i = 0; i < total; ++i) {
+				const bool transparent = (msk[i] & 0x00FFFFFFu) != 0;
+				dst[i] = transparent ? 0u : (dst[i] | 0xFF000000u);
+			}
+		} else {
+			const int total = colorImg.width() * colorImg.height();
+			auto* dst = reinterpret_cast<quint32*>(colorImg.bits());
+			for (int i = 0; i < total; ++i) {
+				if ((dst[i] & 0x00FFFFFFu) != 0) dst[i] |= 0xFF000000u;
+			}
+		}
+	}
+	if (ii.hbmColor) DeleteObject(ii.hbmColor);
+	if (ii.hbmMask) DeleteObject(ii.hbmMask);
+	return colorImg;
+}
 
 quint64 fileTimeToU64(const FILETIME& ft) {
 	return (static_cast<quint64>(ft.dwHighDateTime) << 32) | static_cast<quint64>(ft.dwLowDateTime);
@@ -700,6 +1039,155 @@ QString translateLinuxPath(const QString& rawPath) {
 }
 
 // ============================================================================
+// Native Windows Icon Extraction & QQuickImageProvider (`image://winicon/...`)
+// ============================================================================
+void recordRunningProcessExe(const QString& appId, quint64 hwndVal) {
+#ifdef _WIN32
+	const QString key = appId.trimmed().toLower();
+	if (key.isEmpty() || !hwndVal || g_runningExeByAppId.contains(key)) return;
+	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndVal));
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (!pid) return;
+	HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (!hp) return;
+	wchar_t pathBuf[MAX_PATH * 2] = {};
+	DWORD sz = static_cast<DWORD>(sizeof(pathBuf) / sizeof(wchar_t));
+	if (QueryFullProcessImageNameW(hp, 0, pathBuf, &sz) && sz > 0) {
+		const QString exePath = QString::fromWCharArray(pathBuf, static_cast<int>(sz));
+		if (QFileInfo::exists(exePath)) {
+			g_runningExeByAppId.insert(key, exePath);
+		}
+	}
+	CloseHandle(hp);
+#else
+	Q_UNUSED(appId);
+	Q_UNUSED(hwndVal);
+#endif
+}
+
+QString lookupRunningProcessExe(const QString& appId) {
+	return g_runningExeByAppId.value(appId.trimmed().toLower());
+}
+
+QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize) {
+#ifdef _WIN32
+	if (targetPath.isEmpty()) return {};
+	const int reqDim = qBound(16, qMax(requestedSize.width(), requestedSize.height()) > 0
+		? qMax(requestedSize.width(), requestedSize.height()) : 64, 64);
+	const QString cacheKey = targetPath.toLower() + QLatin1Char('#') + QString::number(reqDim);
+	{
+		QMutexLocker lock(&g_iconCacheMutex);
+		auto it = g_iconCache.constFind(cacheKey);
+		if (it != g_iconCache.constEnd()) return it.value();
+	}
+
+	QString nativePath = QDir::toNativeSeparators(targetPath);
+	if (!QFileInfo::exists(nativePath)) return {};
+
+	// Direct raster image file
+	const QString low = nativePath.toLower();
+	if (low.endsWith(QStringLiteral(".png")) || low.endsWith(QStringLiteral(".jpg"))
+	    || low.endsWith(QStringLiteral(".jpeg")) || low.endsWith(QStringLiteral(".bmp"))
+	    || low.endsWith(QStringLiteral(".webp"))) {
+		QImage img(nativePath);
+		if (!img.isNull()) {
+			if (img.width() > reqDim || img.height() > reqDim) {
+				img = img.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+			}
+			QMutexLocker lock(&g_iconCacheMutex);
+			if (g_iconCache.size() >= 128) g_iconCache.clear();
+			g_iconCache.insert(cacheKey, img);
+			return img;
+		}
+	}
+
+	QImage result;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	std::wstring wpath = nativePath.toStdWString();
+
+	// Primary path: IShellItemImageFactory (crisp high-DPI 32-bit ARGB icons for .lnk, .exe, .ico, UWP)
+	IShellItemImageFactory* factory = nullptr;
+	if (SUCCEEDED(SHCreateItemFromParsingName(wpath.c_str(), nullptr, IID_PPV_ARGS(&factory))) && factory) {
+		HBITMAP hBmp = nullptr;
+		SIZE sz{ reqDim, reqDim };
+		HRESULT hr = factory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp);
+		if (FAILED(hr) || !hBmp) {
+			hr = factory->GetImage(sz, SIIGBF_ICONONLY, &hBmp);
+		}
+		if (SUCCEEDED(hr) && hBmp) {
+			QImage candidate = hbitmapToQImage(hBmp);
+			DeleteObject(hBmp);
+			if (!candidate.isNull() && imageHasNonZeroAlpha(candidate)) {
+				result = candidate;
+			}
+		}
+		factory->Release();
+	}
+
+	// Fallback: SHGetFileInfoW HICON with full color+mask ARGB conversion
+	if (result.isNull()) {
+		SHFILEINFOW sfi{};
+		if (SHGetFileInfoW(wpath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+			result = hiconToQImage(sfi.hIcon);
+			DestroyIcon(sfi.hIcon);
+		}
+	}
+
+	if (needUninit) CoUninitialize();
+
+	if (!result.isNull()) {
+		if (result.width() > reqDim || result.height() > reqDim) {
+			result = result.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+		}
+		QMutexLocker lock(&g_iconCacheMutex);
+		if (g_iconCache.size() >= 128) g_iconCache.clear();
+		g_iconCache.insert(cacheKey, result);
+	}
+	return result;
+#else
+	Q_UNUSED(targetPath);
+	Q_UNUSED(requestedSize);
+	return {};
+#endif
+}
+
+QImage WinIconImageProvider::requestImage(const QString& id, QSize* size, const QSize& requestedSize) {
+	const QString decoded = QUrl::fromPercentEncoding(id.toUtf8());
+	QImage img = extractWindowsIcon(decoded, requestedSize.isValid() ? requestedSize : QSize(64, 64));
+	if (size) *size = img.size();
+	return img;
+}
+
+// ============================================================================
+// QsRegion (Supports nested `Region { Region { item: ... } }` as in ComputerOverlay.qml)
+// ============================================================================
+QQmlListProperty<QObject> QsRegion::regions() {
+	return QQmlListProperty<QObject>(this, &m_regions, &appendObject<QsRegion>, &countObjects, &atObject, &clearObjects);
+}
+
+bool QsRegion::isEmptyMask() const {
+	if (m_item != nullptr) return false;
+	for (QObject* obj : m_regions) {
+		if (auto* child = qobject_cast<QsRegion*>(obj)) {
+			if (!child->isEmptyMask()) return false;
+		}
+	}
+	return true;
+}
+
+void QsRegion::connectChangeSignals(QObject* receiver, const char* slot) const {
+	if (!receiver || !slot) return;
+	QObject::connect(this, SIGNAL(itemChanged()), receiver, slot, Qt::UniqueConnection);
+	for (QObject* obj : m_regions) {
+		if (auto* child = qobject_cast<QsRegion*>(obj)) {
+			child->connectChangeSignals(receiver, slot);
+		}
+	}
+}
+
+// ============================================================================
 // QsScreen
 // ============================================================================
 QsScreen::QsScreen(QScreen* s, QObject* parent) : QObject(parent), m_screen(s) {
@@ -841,12 +1329,13 @@ void LazyLoader::loadNow() {
 }
 
 // ============================================================================
-// HyprlandFocusGrab (Real Win32 WH_MOUSE_LL + WH_KEYBOARD_LL outside-click & Escape dismissal)
+// HyprlandFocusGrab + PopupWindow Grab (Shared Win32 WH_MOUSE_LL + WH_KEYBOARD_LL)
 // ============================================================================
 #ifdef _WIN32
 namespace {
 
 QList<HyprlandFocusGrab*> g_activeGrabs;
+QList<PopupWindow*> g_activePopupGrabs;
 HHOOK g_mouseHook = nullptr;
 HHOOK g_keyHook = nullptr;
 
@@ -854,11 +1343,23 @@ LRESULT CALLBACK focusGrabMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 	if (nCode == HC_ACTION
 	    && (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)) {
 		const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-		if (ms && !g_activeGrabs.isEmpty()) {
-			const auto grabs = g_activeGrabs;
-			for (auto* g : grabs) {
-				if (g && g->active() && !g->containsGlobalScreenPoint(ms->pt.x, ms->pt.y)) {
-					QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection);
+		if (ms) {
+			if (!g_activeGrabs.isEmpty()) {
+				const auto grabs = g_activeGrabs;
+				for (auto* g : grabs) {
+					if (g && g->active() && !g->containsGlobalScreenPoint(ms->pt.x, ms->pt.y)) {
+						const quint64 gen = g->generation();
+						QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection, Q_ARG(quint64, gen));
+					}
+				}
+			}
+			if (!g_activePopupGrabs.isEmpty()) {
+				const auto pops = g_activePopupGrabs;
+				for (auto* p : pops) {
+					if (p && p->isGrabActive() && !p->containsGlobalScreenPoint(ms->pt.x, ms->pt.y)) {
+						const quint64 gen = p->grabGeneration();
+						QMetaObject::invokeMethod(p, "dismissFromGrab", Qt::QueuedConnection, Q_ARG(quint64, gen));
+					}
 				}
 			}
 		}
@@ -869,17 +1370,35 @@ LRESULT CALLBACK focusGrabMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 LRESULT CALLBACK focusGrabKeyProc(int nCode, WPARAM wParam, LPARAM lParam) {
 	if (nCode == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
 		const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-		if (kb && kb->vkCode == VK_ESCAPE && !g_activeGrabs.isEmpty()) {
-			const auto grabs = g_activeGrabs;
-			for (auto* g : grabs) {
-				if (g && g->active()) {
-					// If the popup doesn't hold Win32 focus, dismiss immediately; if it does hold focus,
-					// let QML's own Escape handler run first and dismiss 60ms later only if still open!
-					if (!g->hasForegroundWindow()) {
-						QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection);
-					} else {
-						QTimer::singleShot(60, g, [g]() {
-							if (g->active()) g->dismissFromHook();
+		if (kb && kb->vkCode == VK_ESCAPE) {
+			if (!g_activeGrabs.isEmpty()) {
+				const auto grabs = g_activeGrabs;
+				for (auto* g : grabs) {
+					if (g && g->active()) {
+						const quint64 gen = g->generation();
+						if (!g->hasForegroundWindow()) {
+							QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection, Q_ARG(quint64, gen));
+						} else {
+							QPointer<HyprlandFocusGrab> safeG(g);
+							QTimer::singleShot(60, g, [safeG, gen]() {
+								if (safeG && safeG->active() && safeG->generation() == gen) {
+									safeG->dismissFromHook(gen);
+								}
+							});
+						}
+					}
+				}
+			}
+			if (!g_activePopupGrabs.isEmpty()) {
+				const auto pops = g_activePopupGrabs;
+				for (auto* p : pops) {
+					if (p && p->isGrabActive()) {
+						const quint64 gen = p->grabGeneration();
+						QPointer<PopupWindow> safeP(p);
+						QTimer::singleShot(60, p, [safeP, gen]() {
+							if (safeP && safeP->isGrabActive() && safeP->grabGeneration() == gen) {
+								safeP->dismissFromGrab(gen);
+							}
 						});
 					}
 				}
@@ -890,7 +1409,7 @@ LRESULT CALLBACK focusGrabKeyProc(int nCode, WPARAM wParam, LPARAM lParam) {
 }
 
 void syncFocusGrabHooks() {
-	if (!g_activeGrabs.isEmpty()) {
+	if (!g_activeGrabs.isEmpty() || !g_activePopupGrabs.isEmpty()) {
 		if (!g_mouseHook) g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, focusGrabMouseProc, nullptr, 0);
 		if (!g_keyHook) g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, focusGrabKeyProc, nullptr, 0);
 	} else {
@@ -902,6 +1421,7 @@ void syncFocusGrabHooks() {
 void forceWin32Foreground(HWND hwnd) {
 	if (!hwnd) return;
 	HWND fg = GetForegroundWindow();
+	if (fg == hwnd) return;
 	DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
 	DWORD myTid = GetCurrentThreadId();
 	bool attached = false;
@@ -913,6 +1433,129 @@ void forceWin32Foreground(HWND hwnd) {
 	SetFocus(hwnd);
 	if (attached) {
 		AttachThreadInput(fgTid, myTid, FALSE);
+	}
+}
+
+// ============================================================================
+// OS WorkArea Reservation (SPI_SETWORKAREA + SHAppBarMessage + Maximized Clamp)
+// Works with OR without explorer.exe across all DPI scales (100%..200%+).
+// ============================================================================
+struct ExclusiveBarEntry {
+	PanelWindow* panel = nullptr;
+	HMONITOR monitor = nullptr;
+	bool isBottom = false;
+	int reservePx = 0;
+};
+
+QList<ExclusiveBarEntry> g_exclusiveBars;
+QTimer* g_workAreaWatchdog = nullptr;
+
+struct ClampCtx {
+	HMONITOR targetMon;
+	RECT monRc;
+	RECT workRc;
+	DWORD selfPid;
+};
+
+BOOL CALLBACK clampOverlappingWindowProc(HWND w, LPARAM lp) {
+	const auto* ctx = reinterpret_cast<const ClampCtx*>(lp);
+	if (!w || !IsWindowVisible(w) || IsIconic(w)) return TRUE;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(w, &pid);
+	if (pid == ctx->selfPid) return TRUE;
+	const LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+	if (ex & WS_EX_TOOLWINDOW) return TRUE;
+	BOOL cloaked = FALSE;
+	if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+		return TRUE;
+	}
+	if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != ctx->targetMon) return TRUE;
+
+	RECT wr{};
+	if (!GetWindowRect(w, &wr)) return TRUE;
+	RECT fr = wr;
+	DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof(fr));
+
+	const LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
+	const bool zoomed = IsZoomed(w) != FALSE;
+
+	// Never disturb true borderless fullscreen video/game windows (not zoomed, covering entire monitor without thick frame)
+	const bool coversFullMon = (fr.left <= ctx->monRc.left + 1 && fr.top <= ctx->monRc.top + 1
+	                            && fr.right >= ctx->monRc.right - 1 && fr.bottom >= ctx->monRc.bottom - 1);
+	if (!zoomed && coversFullMon && ((style & WS_CAPTION) == 0 || (style & WS_THICKFRAME) == 0)) {
+		return TRUE;
+	}
+
+	const LONG bL = qMax<LONG>(0, fr.left - wr.left);
+	const LONG bT = qMax<LONG>(0, fr.top - wr.top);
+	const LONG bR = qMax<LONG>(0, wr.right - fr.right);
+	const LONG bB = qMax<LONG>(0, wr.bottom - fr.bottom);
+
+	if (zoomed) {
+		if (fr.top < ctx->workRc.top || fr.bottom > ctx->workRc.bottom) {
+			const int nx = ctx->workRc.left - bL;
+			const int ny = ctx->workRc.top - bT;
+			const int nw = (ctx->workRc.right - ctx->workRc.left) + bL + bR;
+			const int nh = (ctx->workRc.bottom - ctx->workRc.top) + bT + bB;
+			SetWindowPos(w, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+		}
+		return TRUE;
+	}
+
+	// Non-zoomed normal app window whose top edge slipped underneath the TopBar
+	if ((style & WS_CAPTION) && (style & WS_THICKFRAME) && fr.top < ctx->workRc.top && fr.top >= ctx->monRc.top - 12) {
+		const int newTop = ctx->workRc.top - bT;
+		const int maxH = (ctx->workRc.bottom - ctx->workRc.top) + bT + bB;
+		const int curH = wr.bottom - wr.top;
+		const int nh = qMin(curH, maxH);
+		SetWindowPos(w, nullptr, wr.left, newTop, wr.right - wr.left, nh,
+		             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+	}
+	return TRUE;
+}
+
+void applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
+	if (!hMon) return;
+	MONITORINFO mi{};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW(hMon, &mi)) return;
+
+	int topRes = 0;
+	int botRes = 0;
+	for (const auto& e : g_exclusiveBars) {
+		if (e.monitor == hMon) {
+			if (e.isBottom) botRes = qMax(botRes, e.reservePx);
+			else topRes = qMax(topRes, e.reservePx);
+		}
+	}
+
+	RECT desired = mi.rcMonitor;
+	desired.top = mi.rcMonitor.top + static_cast<LONG>(topRes);
+	desired.bottom = std::max<LONG>(desired.top + 200L, mi.rcMonitor.bottom - static_cast<LONG>(botRes));
+
+	const bool diff = (mi.rcWork.left != desired.left || mi.rcWork.top != desired.top
+	                   || mi.rcWork.right != desired.right || mi.rcWork.bottom != desired.bottom);
+	if (diff) {
+		SystemParametersInfoW(SPI_SETWORKAREA, 0, &desired, SPIF_SENDCHANGE);
+	}
+	if (clampWindows && (topRes > 0 || botRes > 0)) {
+		ClampCtx ctx{ hMon, mi.rcMonitor, desired, GetCurrentProcessId() };
+		EnumWindows(clampOverlappingWindowProc, reinterpret_cast<LPARAM>(&ctx));
+	}
+}
+
+void ensureWorkAreaWatchdogRunning() {
+	if (!g_activeEngine) return;
+	if (!g_workAreaWatchdog) {
+		g_workAreaWatchdog = new QTimer(g_activeEngine);
+		QObject::connect(g_workAreaWatchdog, &QTimer::timeout, g_activeEngine, []() {
+			PanelWindow::ensureWorkAreasIntact();
+		});
+	}
+	if (!g_exclusiveBars.isEmpty()) {
+		if (!g_workAreaWatchdog->isActive()) g_workAreaWatchdog->start(3000);
+	} else {
+		g_workAreaWatchdog->stop();
 	}
 }
 
@@ -935,6 +1578,8 @@ void HyprlandFocusGrab::setActive(bool a) {
 	if (m_active == a) return;
 	m_active = a;
 	m_armed = false;
+	++m_gen;
+	const quint64 gen = m_gen;
 	emit activeChanged();
 #ifdef _WIN32
 	if (a) {
@@ -946,8 +1591,8 @@ void HyprlandFocusGrab::setActive(bool a) {
 #endif
 	if (a) {
 		// Short grace delay so the click that opened the popup finishes before arming outside-click dismiss
-		QTimer::singleShot(140, this, [this]() {
-			if (m_active) m_armed = true;
+		QTimer::singleShot(140, this, [this, gen]() {
+			if (m_active && m_gen == gen) m_armed = true;
 		});
 	}
 }
@@ -1001,8 +1646,9 @@ bool HyprlandFocusGrab::hasForegroundWindow() const {
 	return false;
 }
 
-void HyprlandFocusGrab::dismissFromHook() {
+void HyprlandFocusGrab::dismissFromHook(quint64 expectedGen) {
 	if (!m_active || !m_armed) return;
+	if (expectedGen != 0 && expectedGen != m_gen) return;
 	m_armed = false;
 	emit cleared();
 }
@@ -1023,6 +1669,8 @@ void HyprlandFocusGrab::onAppStateOrFocusChanged() {
 
 // ============================================================================
 // ScreencopyView (Real Win32 PrintWindow live window thumbnail for DockPreview & Expose)
+// Note: DockPreview/Expose bind `visible: hasContent`, so capture eligibility MUST check
+// the owning QQuickWindow visibility rather than this item's own `isVisible()`!
 // ============================================================================
 ScreencopyView::ScreencopyView(QQuickItem* parent) : QQuickPaintedItem(parent) {
 	setRenderTarget(QQuickPaintedItem::FramebufferObject);
@@ -1032,12 +1680,20 @@ ScreencopyView::ScreencopyView(QQuickItem* parent) : QQuickPaintedItem(parent) {
 
 ScreencopyView::~ScreencopyView() {
 	m_timer.stop();
+	if (m_winVisConn) disconnect(m_winVisConn);
+}
+
+bool ScreencopyView::isCaptureEligible() const {
+	QQuickWindow* w = window();
+	if (!w || !w->isVisible()) return false;
+	if (parentItem() && !parentItem()->isVisible()) return false;
+	return true;
 }
 
 void ScreencopyView::setCaptureSource(const QVariant& s) {
 	m_src = s;
 	emit changed();
-	if (isVisible()) {
+	if (isCaptureEligible()) {
 		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
 	}
 	updateCaptureTimer();
@@ -1048,29 +1704,46 @@ void ScreencopyView::setLive(bool v) {
 	m_live = v;
 	emit changed();
 	updateCaptureTimer();
-	if (v && isVisible()) {
+	if (v && isCaptureEligible()) {
 		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
+	}
+}
+
+void ScreencopyView::onWindowVisibleChanged() {
+	if (!isCaptureEligible()) {
+		m_timer.stop();
+		if (!m_frame.isNull()) {
+			m_frame = QImage();
+			emit changed();
+		}
+	} else {
+		QTimer::singleShot(16, this, &ScreencopyView::captureFrame);
+		updateCaptureTimer();
 	}
 }
 
 void ScreencopyView::itemChange(ItemChange change, const ItemChangeData& value) {
 	QQuickPaintedItem::itemChange(change, value);
-	if (change == ItemVisibleHasChanged) {
-		if (!value.boolValue) {
+	if (change == ItemSceneChange) {
+		if (m_winVisConn) disconnect(m_winVisConn);
+		if (value.window) {
+			m_winVisConn = connect(value.window, &QWindow::visibleChanged, this, &ScreencopyView::onWindowVisibleChanged);
+			if (isCaptureEligible()) {
+				QTimer::singleShot(16, this, &ScreencopyView::captureFrame);
+				updateCaptureTimer();
+			}
+		} else {
 			m_timer.stop();
 			if (!m_frame.isNull()) {
 				m_frame = QImage();
 				emit changed();
 			}
-		} else {
-			QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
-			updateCaptureTimer();
 		}
 	}
 }
 
 void ScreencopyView::updateCaptureTimer() {
-	if (m_live && isVisible() && m_src.isValid()) {
+	if (m_live && isCaptureEligible() && m_src.isValid()) {
 		if (!m_timer.isActive()) m_timer.start(500);
 	} else {
 		m_timer.stop();
@@ -1079,7 +1752,7 @@ void ScreencopyView::updateCaptureTimer() {
 
 void ScreencopyView::captureFrame() {
 #ifdef _WIN32
-	if (!isVisible()) return;
+	if (!isCaptureEligible()) return;
 	auto* top = qobject_cast<HyprToplevel*>(m_src.value<QObject*>());
 	if (!top) return;
 	bool ok = false;
@@ -1109,12 +1782,12 @@ void ScreencopyView::captureFrame() {
 	bool captured = false;
 	if (bmp && bits) {
 		HGDIOBJ old = SelectObject(memDc, bmp);
-		// PW_RENDERFULLCONTENT (0x2) captures D3D11/Chromium/Electron/GPUI windows cleanly!
+		// PW_RENDERFULLCONTENT (0x2) captures D3D11/Chromium/Electron/Firefox/Zen/GPUI windows cleanly!
 		captured = PrintWindow(hwnd, memDc, 0x00000002) != 0;
 		if (!captured) captured = PrintWindow(hwnd, memDc, 0) != 0;
 		if (captured) {
-			QImage full(reinterpret_cast<const uchar*>(bits), srcW, srcH, srcW * 4, QImage::Format_ARGB32);
-			// Downscale immediately to thumbnail resolution to keep GPU texture memory tiny (<360 KB)
+			// Format_RGB32 forces opaque alpha (0xFF), preventing GDI PrintWindow's 0x00 alpha bytes from rendering invisible!
+			QImage full(reinterpret_cast<const uchar*>(bits), srcW, srcH, srcW * 4, QImage::Format_RGB32);
 			const int maxW = m_constraintSize.width() > 32 ? static_cast<int>(m_constraintSize.width()) : 352;
 			const int maxH = m_constraintSize.height() > 32 ? static_cast<int>(m_constraintSize.height()) : 256;
 			m_frame = full.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -1272,20 +1945,45 @@ void PanelWindow::setExclusionMode(int m) {
 void PanelWindow::setAboveWindows(bool v) {
 	if (m_aboveWindows != v) {
 		m_aboveWindows = v;
+		if (!isVisible()) {
+			Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool;
+			if (m_aboveWindows) fl |= Qt::WindowStaysOnTopHint;
+			if (!m_focusable) fl |= Qt::WindowDoesNotAcceptFocus;
+			setFlags(fl);
+		}
 		emit layoutChanged();
-		if (isVisible()) applyWin32PanelFlags();
+		if (isVisible()) applyWin32PanelFlags(false);
 	}
 }
 
 void PanelWindow::setFocusable(bool v) {
 	if (m_focusable != v) {
 		m_focusable = v;
-		Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint;
-		if (!m_focusable) fl |= Qt::WindowDoesNotAcceptFocus;
-		setFlags(fl);
+		// Never call setFlags() while visible — Qt on Windows can recreate/flash the HWND!
+		if (!isVisible()) {
+			Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool;
+			if (m_aboveWindows) fl |= Qt::WindowStaysOnTopHint;
+			if (!m_focusable) fl |= Qt::WindowDoesNotAcceptFocus;
+			setFlags(fl);
+		}
 		emit layoutChanged();
-		if (isVisible()) applyWin32PanelFlags();
+		if (isVisible()) applyWin32PanelFlags(m_focusable);
 	}
+}
+
+void PanelWindow::setMask(QsRegion* r) {
+	if (m_mask != r) {
+		m_mask = r;
+		if (m_mask) {
+			m_mask->connectChangeSignals(this, SLOT(refreshMaskFlags()));
+		}
+		emit layoutChanged();
+		if (isVisible()) applyWin32PanelFlags(false);
+	}
+}
+
+void PanelWindow::refreshMaskFlags() {
+	if (isVisible()) applyWin32PanelFlags(false);
 }
 
 void PanelWindow::setImplicitWidth(int w) {
@@ -1307,7 +2005,7 @@ void PanelWindow::setImplicitHeight(int h) {
 void PanelWindow::setLayerNamespace(const QString& ns) {
 	if (m_layerNs != ns) {
 		m_layerNs = ns;
-		if (isVisible()) applyWin32PanelFlags();
+		if (isVisible()) applyWin32PanelFlags(false);
 	}
 }
 
@@ -1355,13 +2053,16 @@ void PanelWindow::syncGeometry() {
 	if (geometry() != target) {
 		setGeometry(target);
 	}
-	applyWin32PanelFlags();
+	applyWin32PanelFlags(false);
 	registerAppBarIfNeeded(target);
 }
 
 void PanelWindow::showEvent(QShowEvent* ev) {
 	QQuickWindow::showEvent(ev);
 	syncGeometry();
+	if (m_focusable) {
+		applyWin32PanelFlags(true);
+	}
 }
 
 void PanelWindow::hideEvent(QHideEvent* ev) {
@@ -1370,11 +2071,12 @@ void PanelWindow::hideEvent(QHideEvent* ev) {
 	scheduleIdleTrim();
 }
 
-void PanelWindow::applyWin32PanelFlags() {
+void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (!hwnd) return;
 	const bool isBackdrop = (m_layerNs == QStringLiteral("obuntu-panel-backdrop"));
+	const bool clickThrough = isBackdrop || (m_mask != nullptr && m_mask->isEmptyMask());
 	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 	ex |= WS_EX_TOOLWINDOW;
 	if (m_aboveWindows && !isBackdrop) {
@@ -1382,9 +2084,7 @@ void PanelWindow::applyWin32PanelFlags() {
 	} else {
 		ex &= ~WS_EX_TOPMOST;
 	}
-	if (isBackdrop) {
-		// Real WH_MOUSE_LL in HyprlandFocusGrab handles all outside clicks natively; never let the transparent
-		// backdrop sit on top of QuickPanel or swallow clicks!
+	if (clickThrough) {
 		ex |= WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
 	} else {
 		ex &= ~WS_EX_TRANSPARENT;
@@ -1393,13 +2093,15 @@ void PanelWindow::applyWin32PanelFlags() {
 	}
 	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
 	UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-	if (!m_focusable || isBackdrop) swpFlags |= SWP_NOACTIVATE;
+	if (!activateIfFocusable || !m_focusable || clickThrough) swpFlags |= SWP_NOACTIVATE;
 	HWND insertAfter = (!m_aboveWindows || isBackdrop) ? HWND_BOTTOM : HWND_TOPMOST;
 	SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0, swpFlags);
-	if (m_focusable && !isBackdrop && isVisible()) {
+	if (activateIfFocusable && m_focusable && !clickThrough && isVisible()) {
 		forceWin32Foreground(hwnd);
 		requestActivate();
 	}
+#else
+	Q_UNUSED(activateIfFocusable);
 #endif
 }
 
@@ -1411,21 +2113,65 @@ void PanelWindow::registerAppBarIfNeeded(const QRect& r) {
 		unregisterAppBar();
 		return;
 	}
+
+	HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi{};
+	mi.cbSize = sizeof(mi);
+	if (!hMon || !GetMonitorInfoW(hMon, &mi)) return;
+
+	RECT winRc{};
+	GetWindowRect(hwnd, &winRc);
 	const qreal dpr = devicePixelRatio();
+	const bool isBottom = m_anchors->bottom() && !m_anchors->top();
+	const int zonePx = static_cast<int>(std::lround(m_exclusiveZone * dpr));
+	int reservePx = zonePx;
+	if (isBottom && winRc.bottom > winRc.top) {
+		reservePx = qMax(zonePx, static_cast<int>(mi.rcMonitor.bottom - winRc.top));
+	} else if (!isBottom && winRc.bottom > winRc.top) {
+		reservePx = qMax(zonePx, static_cast<int>(winRc.bottom - mi.rcMonitor.top));
+	}
+	reservePx = qBound(1, reservePx, static_cast<int>((mi.rcMonitor.bottom - mi.rcMonitor.top) / 4));
+
+	// 1. Register Win32 AppBar (effective when explorer.exe is running)
 	APPBARDATA abd{};
 	abd.cbSize = sizeof(APPBARDATA);
 	abd.hWnd = hwnd;
-	abd.uEdge = m_anchors->bottom() && !m_anchors->top() ? ABE_BOTTOM : ABE_TOP;
-	abd.rc.left = static_cast<LONG>(r.left() * dpr);
-	abd.rc.top = static_cast<LONG>(r.top() * dpr);
-	abd.rc.right = static_cast<LONG>((r.left() + r.width()) * dpr);
-	abd.rc.bottom = static_cast<LONG>((r.top() + r.height()) * dpr);
+	abd.uCallbackMessage = WM_APP + 0x42;
+	abd.uEdge = isBottom ? ABE_BOTTOM : ABE_TOP;
+	abd.rc.left = mi.rcMonitor.left;
+	abd.rc.right = mi.rcMonitor.right;
+	if (isBottom) {
+		abd.rc.bottom = mi.rcMonitor.bottom;
+		abd.rc.top = mi.rcMonitor.bottom - reservePx;
+	} else {
+		abd.rc.top = mi.rcMonitor.top;
+		abd.rc.bottom = mi.rcMonitor.top + reservePx;
+	}
 	if (!m_appbarRegistered) {
 		SHAppBarMessage(ABM_NEW, &abd);
 		m_appbarRegistered = true;
 	}
 	SHAppBarMessage(ABM_QUERYPOS, &abd);
+	if (isBottom) abd.rc.top = abd.rc.bottom - reservePx;
+	else abd.rc.bottom = abd.rc.top + reservePx;
 	SHAppBarMessage(ABM_SETPOS, &abd);
+
+	// 2. Also set OS WorkArea directly via SPI_SETWORKAREA (essential when explorer.exe is NOT running!)
+	bool found = false;
+	for (auto& e : g_exclusiveBars) {
+		if (e.panel == this) {
+			e.monitor = hMon;
+			e.isBottom = isBottom;
+			e.reservePx = reservePx;
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		g_exclusiveBars.append(ExclusiveBarEntry{ this, hMon, isBottom, reservePx });
+	}
+	applyOsWorkAreaForMonitor(hMon, true);
+	ensureWorkAreaWatchdogRunning();
 #else
 	Q_UNUSED(r);
 #endif
@@ -1433,15 +2179,40 @@ void PanelWindow::registerAppBarIfNeeded(const QRect& r) {
 
 void PanelWindow::unregisterAppBar() {
 #ifdef _WIN32
-	if (!m_appbarRegistered) return;
-	HWND hwnd = reinterpret_cast<HWND>(winId());
-	if (hwnd) {
-		APPBARDATA abd{};
-		abd.cbSize = sizeof(APPBARDATA);
-		abd.hWnd = hwnd;
-		SHAppBarMessage(ABM_REMOVE, &abd);
+	HMONITOR affectedMon = nullptr;
+	for (int i = g_exclusiveBars.size() - 1; i >= 0; --i) {
+		if (g_exclusiveBars[i].panel == this) {
+			affectedMon = g_exclusiveBars[i].monitor;
+			g_exclusiveBars.removeAt(i);
+		}
 	}
-	m_appbarRegistered = false;
+	if (m_appbarRegistered) {
+		HWND hwnd = reinterpret_cast<HWND>(winId());
+		if (hwnd) {
+			APPBARDATA abd{};
+			abd.cbSize = sizeof(APPBARDATA);
+			abd.hWnd = hwnd;
+			SHAppBarMessage(ABM_REMOVE, &abd);
+		}
+		m_appbarRegistered = false;
+	}
+	if (affectedMon) {
+		applyOsWorkAreaForMonitor(affectedMon, false);
+	}
+	ensureWorkAreaWatchdogRunning();
+#endif
+}
+
+void PanelWindow::ensureWorkAreasIntact() {
+#ifdef _WIN32
+	if (g_exclusiveBars.isEmpty()) return;
+	QSet<HMONITOR> mons;
+	for (const auto& e : g_exclusiveBars) {
+		if (e.monitor) mons.insert(e.monitor);
+	}
+	for (HMONITOR hMon : mons) {
+		applyOsWorkAreaForMonitor(hMon, true);
+	}
 #endif
 }
 
@@ -1491,7 +2262,7 @@ void FloatingWindow::hideEvent(QHideEvent* ev) {
 }
 
 // ============================================================================
-// PopupWindow (Non-focus-stealing tooltips/previews + screen-clamped positioning)
+// PopupWindow (Non-focus-stealing tooltips/previews + grabFocus outside-click dismiss)
 // ============================================================================
 PopupWindow::PopupWindow(QWindow* parent)
 	: QQuickWindow(parent), m_anchor(new QsPopupAnchor(this)) {
@@ -1499,15 +2270,33 @@ PopupWindow::PopupWindow(QWindow* parent)
 	setColor(Qt::transparent);
 	setPersistentSceneGraph(false);
 	setPersistentGraphics(false);
-	connect(m_anchor, &QsPopupAnchor::changed, this, &PopupWindow::reposition);
+	connect(m_anchor, &QsPopupAnchor::changed, this, [this]() { reposition(false); });
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
+		if (m_grabFocus && m_grabArmed && isVisible() && st != Qt::ApplicationActive) {
+			m_grabArmed = false;
+			hide();
+		}
+	});
+}
+
+PopupWindow::~PopupWindow() {
+#ifdef _WIN32
+	g_activePopupGrabs.removeAll(this);
+	syncFocusGrabHooks();
+#endif
 }
 
 void PopupWindow::setGrabFocus(bool g) {
 	if (m_grabFocus == g) return;
 	m_grabFocus = g;
-	Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint;
-	if (!m_grabFocus) fl |= Qt::WindowDoesNotAcceptFocus;
-	setFlags(fl);
+	if (!isVisible()) {
+		Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint;
+		if (!m_grabFocus) fl |= Qt::WindowDoesNotAcceptFocus;
+		setFlags(fl);
+	} else {
+		syncGrabRegistration();
+		reposition(m_grabFocus);
+	}
 	emit layoutChanged();
 }
 
@@ -1517,17 +2306,59 @@ QQmlListProperty<QObject> PopupWindow::data() {
 
 void PopupWindow::setImplicitWidth(int w) {
 	m_implicitWidth = qMax(1, w);
-	if (isVisible()) reposition();
+	if (isVisible()) reposition(false);
 	emit layoutChanged();
 }
 
 void PopupWindow::setImplicitHeight(int h) {
 	m_implicitHeight = qMax(1, h);
-	if (isVisible()) reposition();
+	if (isVisible()) reposition(false);
 	emit layoutChanged();
 }
 
-void PopupWindow::reposition() {
+void PopupWindow::syncGrabRegistration() {
+	m_grabArmed = false;
+	++m_grabGen;
+	const quint64 gen = m_grabGen;
+#ifdef _WIN32
+	if (m_grabFocus && isVisible()) {
+		if (!g_activePopupGrabs.contains(this)) g_activePopupGrabs.append(this);
+	} else {
+		g_activePopupGrabs.removeAll(this);
+	}
+	syncFocusGrabHooks();
+#endif
+	if (m_grabFocus && isVisible()) {
+		QTimer::singleShot(140, this, [this, gen]() {
+			if (m_grabFocus && isVisible() && m_grabGen == gen) m_grabArmed = true;
+		});
+	}
+}
+
+bool PopupWindow::containsGlobalScreenPoint(int sx, int sy) const {
+#ifdef _WIN32
+	if (!m_grabArmed) return true;
+	HWND hwnd = reinterpret_cast<HWND>(winId());
+	if (!hwnd) return false;
+	RECT rc{};
+	if (GetWindowRect(hwnd, &rc)) {
+		return sx >= rc.left && sx < rc.right && sy >= rc.top && sy < rc.bottom;
+	}
+#else
+	Q_UNUSED(sx);
+	Q_UNUSED(sy);
+#endif
+	return false;
+}
+
+void PopupWindow::dismissFromGrab(quint64 expectedGen) {
+	if (!m_grabFocus || !m_grabArmed || !isVisible()) return;
+	if (expectedGen != 0 && expectedGen != m_grabGen) return;
+	m_grabArmed = false;
+	hide();
+}
+
+void PopupWindow::reposition(bool activateIfGrab) {
 	if (!isVisible()) return;
 	QPoint base(100, 32);
 	QScreen* sc = QGuiApplication::primaryScreen();
@@ -1558,21 +2389,25 @@ void PopupWindow::reposition() {
 		else ex &= ~WS_EX_NOACTIVATE;
 		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
 		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-		             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (m_grabFocus ? 0 : SWP_NOACTIVATE));
-		if (m_grabFocus) {
+		             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | ((activateIfGrab && m_grabFocus) ? 0 : SWP_NOACTIVATE));
+		if (activateIfGrab && m_grabFocus) {
 			forceWin32Foreground(hwnd);
 			requestActivate();
 		}
 	}
+#else
+	Q_UNUSED(activateIfGrab);
 #endif
 }
 
 void PopupWindow::showEvent(QShowEvent* ev) {
 	QQuickWindow::showEvent(ev);
-	reposition();
+	syncGrabRegistration();
+	reposition(m_grabFocus);
 }
 
 void PopupWindow::hideEvent(QHideEvent* ev) {
+	syncGrabRegistration();
 	QQuickWindow::hideEvent(ev);
 	scheduleIdleTrim();
 }
@@ -1910,7 +2745,98 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 15. Direct shell snippets (Lock, Suspend, Reboot, Poweroff, AI Usage trigger)
+	// 15. Native in-process Win32 Wi-Fi (`nmcli` / `obuntu-network wifi-connect` — real wlanapi networks!)
+	if (first == QStringLiteral("nmcli")) {
+		if (joined.contains(QStringLiteral("radio wifi"))) {
+			if (joined.endsWith(QStringLiteral(" on"))) {
+				finishBuiltinImmediate(QByteArray(), setWinWifiRadio(true) ? 0 : 1);
+				return true;
+			}
+			if (joined.endsWith(QStringLiteral(" off"))) {
+				finishBuiltinImmediate(QByteArray(), setWinWifiRadio(false) ? 0 : 1);
+				return true;
+			}
+			finishBuiltinImmediate(buildWinNmcliWifiRadio());
+			return true;
+		}
+		if (joined.contains(QStringLiteral("device wifi list"))) {
+			finishBuiltinImmediate(buildWinNmcliWifiList());
+			return true;
+		}
+		if (joined.contains(QStringLiteral("device disconnect"))) {
+			finishBuiltinImmediate(QByteArray(), disconnectWinWifi() ? 0 : 1);
+			return true;
+		}
+		if (joined.contains(QStringLiteral("DEVICE,TYPE,STATE,CONNECTION"))) {
+			finishBuiltinImmediate(buildWinNmcliDevices(true));
+			return true;
+		}
+		if (joined.contains(QStringLiteral("DEVICE,TYPE"))) {
+			finishBuiltinImmediate(buildWinNmcliDevices(false));
+			return true;
+		}
+		finishBuiltinImmediate(QByteArray());
+		return true;
+	}
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("802-11-wireless.ssid"))) {
+		finishBuiltinImmediate(buildWinNmcliSavedProfiles());
+		return true;
+	}
+	if (first == QStringLiteral("obuntu-network") && m_command.value(1) == QStringLiteral("wifi-connect") && m_command.size() >= 3) {
+		const QString ssid = m_command[2];
+		QProcess p;
+		p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
+		p.start(QStringLiteral("netsh.exe"), { QStringLiteral("wlan"), QStringLiteral("connect"), QStringLiteral("name=") + ssid });
+		const bool ok = p.waitForFinished(3000) && p.exitCode() == 0;
+		finishBuiltinImmediate(QByteArray(), ok ? 0 : 1);
+		return true;
+	}
+
+	// 16. Native in-process Win32 Display Brightness (`brightnessctl`)
+	if (first == QStringLiteral("brightnessctl")) {
+		if (joined.contains(QStringLiteral("kbd_backlight"))) {
+			finishBuiltinImmediate(QByteArray());
+			return true;
+		}
+		const int pct = queryWindowsBrightnessPct();
+		if (pct >= 0) {
+			finishBuiltinImmediate(QStringLiteral("win_lcd,backlight,%1,%1%,100\n").arg(pct).toUtf8());
+		} else {
+			finishBuiltinImmediate(QByteArray());
+		}
+		return true;
+	}
+
+	// 17. Native in-process Tailscale status (`tsProc` — zero WSL bash spawn!)
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("tailscale status --json"))) {
+		QString tsExe = QStringLiteral("C:\\Program Files\\Tailscale\\tailscale.exe");
+		if (!QFileInfo::exists(tsExe)) tsExe = QStandardPaths::findExecutable(QStringLiteral("tailscale"));
+		if (tsExe.isEmpty()) {
+			finishBuiltinImmediate(QByteArray("NOTINSTALLED\n"));
+			return true;
+		}
+		QProcess p;
+		p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
+		p.start(tsExe, { QStringLiteral("status"), QStringLiteral("--json") });
+		QByteArray out("{}\n");
+		if (p.waitForFinished(2500)) {
+			const QByteArray raw = p.readAllStandardOutput().trimmed();
+			if (!raw.isEmpty()) out = raw + "\n";
+		}
+		finishBuiltinImmediate(out);
+		return true;
+	}
+
+	// 18. Native in-process Voice / Dictate startup probe (`voiceProc` — zero WSL bash spawn!)
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("obuntu-dictate status"))) {
+		finishBuiltinImmediate(QByteArray("stopped\nno\n"));
+		return true;
+	}
+
+	// 19. Direct shell snippets (Lock, Suspend, Reboot, Poweroff, AI Usage trigger)
 	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
 	    && m_command.size() >= 3 && tryHandleDirectShellSnippet(m_command[2])) {
 		finishBuiltinImmediate(QByteArray());
@@ -1974,6 +2900,10 @@ void QsProcess::startProc() {
 
 	QStringList args = m_command.mid(1);
 	QString prog = resolveWindowsCommand(m_command.first(), args);
+	if (prog.isEmpty()) {
+		finishBuiltinImmediate(QByteArray(), 1);
+		return;
+	}
 	m_proc->start(prog, args);
 }
 
@@ -2193,6 +3123,16 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 	if (list.isEmpty()) return;
 
 	if (tryHandleInProcessIpcCommand(list.first(), list.mid(1))) return;
+#ifdef _WIN32
+	// Native 0ms screen brightness slider from QuickPanel -> Power
+	if (list.first() == QStringLiteral("obuntu-osd") && list.size() >= 4
+	    && list[1] == QStringLiteral("brightness") && list[2] == QStringLiteral("set")) {
+		bool ok = false;
+		const int pct = list[3].toInt(&ok);
+		if (ok) setWindowsBrightnessPct(pct);
+		return;
+	}
+#endif
 	if ((list.first() == QStringLiteral("bash") || list.first() == QStringLiteral("sh"))
 	    && list.size() >= 3 && tryHandleDirectShellSnippet(list[2])) {
 		return;
@@ -2204,7 +3144,52 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 }
 
 QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallback) const {
-	if (QFileInfo::exists(name)) return QUrl::fromLocalFile(name).toString();
+	const QString trimmed = name.trimmed();
+	if (trimmed.isEmpty()) {
+		return (fallback.typeId() == QMetaType::QString) ? fallback.toString() : QString();
+	}
+	if (trimmed.startsWith(QStringLiteral("image://")) || trimmed.startsWith(QStringLiteral("file://"))) {
+		return trimmed;
+	}
+
+	auto toIconUrl = [](const QString& filePath) -> QString {
+		if (filePath.isEmpty() || !QFileInfo::exists(filePath)) return {};
+		const QString low = filePath.toLower();
+		if (low.endsWith(QStringLiteral(".png")) || low.endsWith(QStringLiteral(".svg"))
+		    || low.endsWith(QStringLiteral(".jpg")) || low.endsWith(QStringLiteral(".jpeg"))
+		    || low.endsWith(QStringLiteral(".webp"))) {
+			return QUrl::fromLocalFile(filePath).toString();
+		}
+		return QStringLiteral("image://winicon/") + QString::fromUtf8(QUrl::toPercentEncoding(filePath));
+	};
+
+	// 1. Direct file path (or translated Linux path)
+	const QString translated = translateLinuxPath(trimmed);
+	if (QFileInfo::exists(translated)) return toIconUrl(translated);
+	if (QFileInfo::exists(trimmed)) return toIconUrl(trimmed);
+
+	// 2. Lookup via DesktopEntries (matches Start Menu .lnk / resolved .exe / running apps)
+	if (g_desktopEntriesInstance) {
+		const QString target = g_desktopEntriesInstance->iconTargetForQuery(trimmed);
+		if (!target.isEmpty()) {
+			const QString url = toIconUrl(target);
+			if (!url.isEmpty()) return url;
+		}
+	}
+
+	// 3. Lookup via live running process executable cache
+	const QString runningExe = lookupRunningProcessExe(trimmed);
+	if (!runningExe.isEmpty()) {
+		const QString url = toIconUrl(runningExe);
+		if (!url.isEmpty()) return url;
+	}
+
+	// 4. Lookup in Obuntu bin / PATH
+	const QString obuntuExe = obuntuRootDir() + QStringLiteral("\\bin\\") + trimmed + QStringLiteral(".exe");
+	if (QFileInfo::exists(obuntuExe)) return toIconUrl(obuntuExe);
+	const QString pathExe = QStandardPaths::findExecutable(trimmed);
+	if (!pathExe.isEmpty()) return toIconUrl(pathExe);
+
 	if (fallback.typeId() == QMetaType::QString) return fallback.toString();
 	return {};
 }
@@ -2372,6 +3357,7 @@ void HyprlandSingleton::pollWm() {
 		QString title = w.value(QStringLiteral("title")).toString();
 		QString appId = w.value(QStringLiteral("process_name")).toString();
 		if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
+		recordRunningProcessExe(appId, hwnd);
 		int wsId = w.value(QStringLiteral("workspace")).toInt(1);
 		bool focused = w.value(QStringLiteral("focused")).toBool(false);
 		bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
@@ -2388,6 +3374,7 @@ void HyprlandSingleton::pollWm() {
 		ws->toplevels()->setValues(perWs.value(ws->id()));
 	}
 	m_toplevels->setValues(allTops);
+	PanelWindow::ensureWorkAreasIntact();
 	emit stateChanged();
 
 	if (activeWs != m_lastActiveWsId) {
@@ -2485,8 +3472,13 @@ void DesktopEntry::execute() const {
 #endif
 }
 
+DesktopEntriesSingleton* DesktopEntriesSingleton::instance() {
+	return g_desktopEntriesInstance;
+}
+
 DesktopEntriesSingleton::DesktopEntriesSingleton(QObject* parent)
 	: QObject(parent), m_apps(new ObjectModel(this)) {
+	g_desktopEntriesInstance = this;
 	scanWindowsApps();
 }
 
@@ -2495,24 +3487,62 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 	QVariantList vals;
 
 	auto addEntry = [&](const QString& id, const QString& name, const QString& target,
-	                    const QStringList& cats, const QString& cls, const QString& comment = QString()) {
+	                    const QStringList& cats, const QString& cls, const QString& comment = QString(),
+	                    const QString& icon = QString()) {
 		const QString key = name.toLower();
 		if (seenNames.contains(key)) return;
 		seenNames.insert(key);
-		auto* e = new DesktopEntry(id, name, target, cats, cls, comment, QString(), this);
+		auto* e = new DesktopEntry(id, name, target, cats, cls, comment, icon, this);
 		m_entries.append(e);
 		vals.append(QVariant::fromValue(e));
 	};
 
-	// Core Obuntu native apps always indexed first
-	addEntry(QStringLiteral("obuntu-terminal"), QStringLiteral("Terminal"), QStringLiteral("obuntu-launch terminal"), { QStringLiteral("System") }, QStringLiteral("WindowsTerminal"), QStringLiteral("Obuntu Terminal"));
-	addEntry(QStringLiteral("flea"), QStringLiteral("Files (Flea)"), QStringLiteral("obuntu-launch files"), { QStringLiteral("System") }, QStringLiteral("flea-gui"), QStringLiteral("GPUI Native File Manager"));
-	addEntry(QStringLiteral("zen"), QStringLiteral("Browser"), QStringLiteral("obuntu-launch browser"), { QStringLiteral("Network") }, QStringLiteral("zen"), QStringLiteral("Preferred Web Browser"));
-	addEntry(QStringLiteral("obuntu-security"), QStringLiteral("Security Center"), QStringLiteral("obuntu-security center open overview"), { QStringLiteral("Settings") }, QStringLiteral("quickshell"), QStringLiteral("Obuntu CE+ Security & Privacy"));
-	addEntry(QStringLiteral("obuntu-ai"), QStringLiteral("Obuntu AI Hub"), QStringLiteral("obuntu-ai panel"), { QStringLiteral("Development") }, QStringLiteral("dev.obuntu.ai"), QStringLiteral("AI Providers, Models & Routing"));
-	addEntry(QStringLiteral("obuntu-monitor"), QStringLiteral("System Monitor"), QStringLiteral("obuntu-launch terminal --float btop"), { QStringLiteral("System") }, QStringLiteral("btop4win"), QStringLiteral("CPU, Memory & Processes"));
+	auto firstExisting = [](const QStringList& paths) -> QString {
+		for (const QString& p : paths) {
+			if (!p.isEmpty() && QFileInfo::exists(p)) return p;
+		}
+		return {};
+	};
 
-	// Scan Windows Start Menu shortcuts (.lnk)
+	const QString localApp = qEnvironmentVariable("LOCALAPPDATA");
+	const QString progFiles = qEnvironmentVariable("ProgramFiles");
+	const QString progFiles86 = qEnvironmentVariable("ProgramFiles(x86)");
+	const QString sys32 = qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32");
+
+	const QString termIcon = firstExisting({
+		localApp + QStringLiteral("\\Microsoft\\WindowsApps\\wt.exe"),
+		sys32 + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe"),
+		sys32 + QStringLiteral("\\cmd.exe")
+	});
+	const QString fleaIcon = firstExisting({
+		obuntuRootDir() + QStringLiteral("\\bin\\flea-gui.exe"),
+		obuntuRootDir() + QStringLiteral("\\bin\\flea.exe"),
+		qEnvironmentVariable("SystemRoot") + QStringLiteral("\\explorer.exe")
+	});
+	const QString browserIcon = firstExisting({
+		progFiles + QStringLiteral("\\Zen Browser\\zen.exe"),
+		localApp + QStringLiteral("\\Zen Browser\\zen.exe"),
+		progFiles + QStringLiteral("\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"),
+		progFiles + QStringLiteral("\\Google\\Chrome\\Application\\chrome.exe"),
+		progFiles86 + QStringLiteral("\\Microsoft\\Edge\\Application\\msedge.exe"),
+		progFiles + QStringLiteral("\\Mozilla Firefox\\firefox.exe")
+	});
+	const QString qsExeIcon = QCoreApplication::applicationFilePath();
+	const QString monIcon = firstExisting({
+		obuntuRootDir() + QStringLiteral("\\bin\\btop4win.exe"),
+		sys32 + QStringLiteral("\\Taskmgr.exe"),
+		termIcon
+	});
+
+	// Core Obuntu native apps always indexed first
+	addEntry(QStringLiteral("obuntu-terminal"), QStringLiteral("Terminal"), QStringLiteral("obuntu-launch terminal"), { QStringLiteral("System") }, QStringLiteral("WindowsTerminal"), QStringLiteral("Obuntu Terminal"), termIcon);
+	addEntry(QStringLiteral("flea"), QStringLiteral("Files (Flea)"), QStringLiteral("obuntu-launch files"), { QStringLiteral("System") }, QStringLiteral("flea-gui"), QStringLiteral("GPUI Native File Manager"), fleaIcon);
+	addEntry(QStringLiteral("zen"), QStringLiteral("Browser"), QStringLiteral("obuntu-launch browser"), { QStringLiteral("Network") }, QStringLiteral("zen"), QStringLiteral("Preferred Web Browser"), browserIcon);
+	addEntry(QStringLiteral("obuntu-security"), QStringLiteral("Security Center"), QStringLiteral("obuntu-security center open overview"), { QStringLiteral("Settings") }, QStringLiteral("quickshell"), QStringLiteral("Obuntu CE+ Security & Privacy"), qsExeIcon);
+	addEntry(QStringLiteral("obuntu-ai"), QStringLiteral("Obuntu AI Hub"), QStringLiteral("obuntu-ai panel"), { QStringLiteral("Development") }, QStringLiteral("dev.obuntu.ai"), QStringLiteral("AI Providers, Models & Routing"), qsExeIcon);
+	addEntry(QStringLiteral("obuntu-monitor"), QStringLiteral("System Monitor"), QStringLiteral("obuntu-launch terminal --float btop"), { QStringLiteral("System") }, QStringLiteral("btop4win"), QStringLiteral("CPU, Memory & Processes"), monIcon);
+
+	// Scan Windows Start Menu shortcuts (.lnk) and resolve real target exe -> startupClass + icon
 	const QStringList roots = {
 		qEnvironmentVariable("ProgramData") + QStringLiteral("\\Microsoft\\Windows\\Start Menu\\Programs"),
 		qEnvironmentVariable("APPDATA") + QStringLiteral("\\Microsoft\\Windows\\Start Menu\\Programs"),
@@ -2544,7 +3574,15 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 
 			QString id = low;
 			id.replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
-			addEntry(id, name, path, { cat }, id, fi.dir().dirName());
+			QString startupCls = id;
+#ifdef _WIN32
+			const QString targetExe = resolveShortcutTargetExe(path);
+			if (!targetExe.isEmpty()) {
+				const QString base = QFileInfo(targetExe).completeBaseName().trimmed();
+				if (!base.isEmpty()) startupCls = base;
+			}
+#endif
+			addEntry(id, name, path, { cat }, startupCls, fi.dir().dirName(), path);
 		}
 	}
 	m_apps->setValues(vals);
@@ -2570,11 +3608,38 @@ QVariant DesktopEntriesSingleton::heuristicLookup(const QString& query) const {
 		}
 	}
 	for (auto* e : m_entries) {
-		if (e->name().toLower().contains(low) || e->id().toLower().contains(low)) {
+		if (e->name().toLower().contains(low) || e->id().toLower().contains(low) || e->startupClass().toLower().contains(low)) {
 			return QVariant::fromValue(e);
 		}
 	}
+	// Dynamic fallback for any live running Windows executable (gives Dock, DockPreview & Expose real .exe icons!)
+	const QString exePath = lookupRunningProcessExe(low);
+	if (!exePath.isEmpty()) {
+		auto it = m_dynamicEntries.constFind(low);
+		if (it != m_dynamicEntries.constEnd()) return QVariant::fromValue(it.value());
+		QString pretty = QFileInfo(exePath).completeBaseName();
+		if (!pretty.isEmpty()) pretty[0] = pretty[0].toUpper();
+		auto* dyn = new DesktopEntry(low, pretty, exePath, { QStringLiteral("Utility") }, query.trimmed(), QString(), exePath,
+		                             const_cast<DesktopEntriesSingleton*>(this));
+		m_dynamicEntries.insert(low, dyn);
+		return QVariant::fromValue(dyn);
+	}
 	return QVariant();
+}
+
+QString DesktopEntriesSingleton::iconTargetForQuery(const QString& query) const {
+	const QString low = query.trimmed().toLower();
+	if (low.isEmpty()) return {};
+	for (auto* e : m_entries) {
+		if (e->id().toLower() == low || e->startupClass().toLower() == low || e->name().toLower() == low) {
+			if (!e->icon().isEmpty()) return e->icon();
+		}
+	}
+	auto it = m_dynamicEntries.constFind(low);
+	if (it != m_dynamicEntries.constEnd() && !it.value()->icon().isEmpty()) {
+		return it.value()->icon();
+	}
+	return {};
 }
 
 // ============================================================================
@@ -2890,14 +3955,20 @@ QsIconImage::QsIconImage(QQuickItem* parent) : QQuickPaintedItem(parent) {
 void QsIconImage::setSource(const QString& s) {
 	if (m_source == s) return;
 	m_source = s;
-	QString local = s;
-	if (local.startsWith(QStringLiteral("file:///"))) local = QUrl(local).toLocalFile();
-	else if (local.startsWith(QStringLiteral("file://"))) local = local.mid(7);
-	local = translateLinuxPath(local);
-	if (!local.isEmpty() && QFileInfo::exists(local)) {
-		m_img.load(local);
+	if (s.startsWith(QStringLiteral("image://winicon/"))) {
+		const QString decoded = QUrl::fromPercentEncoding(s.mid(16).toUtf8());
+		const int dim = qBound(16, static_cast<int>(std::ceil(m_size * 2.0)), 64);
+		m_img = extractWindowsIcon(decoded, QSize(dim, dim));
 	} else {
-		m_img = QImage();
+		QString local = s;
+		if (local.startsWith(QStringLiteral("file:///"))) local = QUrl(local).toLocalFile();
+		else if (local.startsWith(QStringLiteral("file://"))) local = local.mid(7);
+		local = translateLinuxPath(local);
+		if (!local.isEmpty() && QFileInfo::exists(local)) {
+			m_img.load(local);
+		} else {
+			m_img = QImage();
+		}
 	}
 	emit changed();
 	update();
@@ -2944,6 +4015,8 @@ void QsIpcServer::start(const QString& pipeName) {
 // Module registration & implicit `qs.*` qmldir mirror (matching upstream Quickshell)
 // ============================================================================
 void registerQmlModules(QQmlEngine& engine) {
+	engine.addImageProvider(QStringLiteral("winicon"), new WinIconImageProvider());
+
 	auto* qs = new QuickshellSingleton(&engine);
 	auto* hypr = new HyprlandSingleton(&engine);
 	auto* tops = new ToplevelManagerSingleton(hypr, &engine);

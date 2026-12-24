@@ -30,6 +30,7 @@ target_link_libraries(quickshell PRIVATE
 	shell32
 	dwmapi
 	ole32
+	uuid
 	wlanapi
 	iphlpapi
 	psapi

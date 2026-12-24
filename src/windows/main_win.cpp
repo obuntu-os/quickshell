@@ -105,7 +105,15 @@ int main(int argc, char* argv[]) {
 	QQmlApplicationEngine engine;
 	qswin::registerQmlModules(engine);
 
-	const QString rootDir = fi.absolutePath();
+	QString rootDir = fi.absolutePath();
+	QString relFile = fi.fileName();
+	{
+		QDir parentDir = fi.dir();
+		if (parentDir.cdUp() && QFileInfo::exists(parentDir.absoluteFilePath(QStringLiteral("shell.qml")))) {
+			rootDir = parentDir.absolutePath();
+			relFile = parentDir.relativeFilePath(fi.absoluteFilePath());
+		}
+	}
 	const QString mirrorImportRoot = qswin::prepareQsImportMirror(rootDir);
 	engine.addImportPath(mirrorImportRoot);
 	engine.addImportPath(rootDir);
@@ -121,16 +129,16 @@ int main(int argc, char* argv[]) {
 		}
 	});
 
-	const QUrl targetUrl = QUrl::fromLocalFile(mirrorImportRoot + QStringLiteral("/qs/") + fi.fileName());
+	const QUrl targetUrl = QUrl::fromLocalFile(mirrorImportRoot + QStringLiteral("/qs/") + relFile);
 	if (checkOnly) {
-		QQmlComponent comp(&engine, targetUrl);
+		QQmlComponent comp(&engine, targetUrl, QQmlComponent::PreferSynchronous);
 		if (comp.isError()) {
 			for (const auto& e : comp.errors()) {
 				QTextStream(stderr) << "[qml-error] " << e.toString() << "\n";
 			}
 			return 1;
 		}
-		QTextStream(stdout) << "QML_CHECK_PASS: " << fi.fileName() << "\n";
+		QTextStream(stdout) << "QML_CHECK_PASS: " << relFile << "\n";
 		return 0;
 	}
 

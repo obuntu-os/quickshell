@@ -11,6 +11,7 @@
 #include <QQmlEngine>
 #include <QQmlListProperty>
 #include <QQmlParserStatus>
+#include <QQuickImageProvider>
 #include <QQuickItem>
 #include <QQuickPaintedItem>
 #include <QQuickWindow>
@@ -28,6 +29,15 @@ void setActiveQmlEngine(QQmlEngine* engine);
 void performMemoryTrim();
 void scheduleIdleTrim();
 QString translateLinuxPath(const QString& rawPath);
+QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize = QSize(64, 64));
+void recordRunningProcessExe(const QString& appId, quint64 hwndVal);
+QString lookupRunningProcessExe(const QString& appId);
+
+class WinIconImageProvider : public QQuickImageProvider {
+public:
+	WinIconImageProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
+	QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override;
+};
 
 // ============================================================================
 // Common ObjectModel wrapper (`{ values: [...] }`) matching upstream Quickshell
@@ -108,20 +118,26 @@ private:
 
 class QsRegion : public QObject {
 	Q_OBJECT
+	Q_CLASSINFO("DefaultProperty", "regions")
 	Q_PROPERTY(QQuickItem* item READ item WRITE setItem NOTIFY itemChanged)
 	Q_PROPERTY(int intersection READ intersection WRITE setIntersection NOTIFY intersectionChanged)
+	Q_PROPERTY(QQmlListProperty<QObject> regions READ regions)
 public:
 	explicit QsRegion(QObject* parent = nullptr) : QObject(parent) {}
 	QQuickItem* item() const { return m_item; }
 	void setItem(QQuickItem* i) { if (m_item != i) { m_item = i; emit itemChanged(); } }
 	int intersection() const { return m_intersection; }
 	void setIntersection(int v) { if (m_intersection != v) { m_intersection = v; emit intersectionChanged(); } }
+	QQmlListProperty<QObject> regions();
+	bool isEmptyMask() const;
+	void connectChangeSignals(QObject* receiver, const char* slot) const;
 signals:
 	void itemChanged();
 	void intersectionChanged();
 private:
 	QQuickItem* m_item = nullptr;
 	int m_intersection = 0;
+	QList<QObject*> m_regions;
 };
 
 class Variants : public QObject, public QQmlParserStatus {
@@ -283,7 +299,8 @@ public:
 	void setActive(bool a);
 	bool containsGlobalScreenPoint(int sx, int sy) const;
 	bool hasForegroundWindow() const;
-	Q_INVOKABLE void dismissFromHook();
+	quint64 generation() const { return m_gen; }
+	Q_INVOKABLE void dismissFromHook(quint64 expectedGen = 0);
 signals:
 	void windowsChanged();
 	void activeChanged();
@@ -294,6 +311,7 @@ private:
 	QVariantList m_windows;
 	bool m_active = false;
 	bool m_armed = false;
+	quint64 m_gen = 0;
 };
 
 class ScreencopyView : public QQuickPaintedItem {
@@ -324,12 +342,15 @@ protected:
 signals:
 	void changed();
 private:
+	bool isCaptureEligible() const;
+	void onWindowVisibleChanged();
 	void updateCaptureTimer();
 	QVariant m_src;
 	QSizeF m_constraintSize;
 	QImage m_frame;
 	QSize m_sourceSize;
 	QTimer m_timer;
+	QMetaObject::Connection m_winVisConn;
 	bool m_live = false;
 	bool m_cursor = false;
 };
@@ -440,10 +461,12 @@ public:
 	int implicitHeight() const { return m_implicitHeight; }
 	void setImplicitHeight(int h);
 	QsRegion* mask() const { return m_mask; }
-	void setMask(QsRegion* r) { m_mask = r; emit layoutChanged(); }
+	void setMask(QsRegion* r);
 	void setLayerNamespace(const QString& ns);
 	QString layerNamespace() const { return m_layerNs; }
 	void syncGeometry();
+	Q_INVOKABLE void refreshMaskFlags();
+	static void ensureWorkAreasIntact();
 signals:
 	void qsScreenChanged();
 	void layoutChanged();
@@ -451,7 +474,7 @@ protected:
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:
-	void applyWin32PanelFlags();
+	void applyWin32PanelFlags(bool activateIfFocusable = false);
 	void registerAppBarIfNeeded(const QRect& r);
 	void unregisterAppBar();
 	QsScreen* m_qsScreen = nullptr;
@@ -561,6 +584,7 @@ class PopupWindow : public QQuickWindow {
 	Q_PROPERTY(int implicitHeight READ implicitHeight WRITE setImplicitHeight NOTIFY layoutChanged)
 public:
 	explicit PopupWindow(QWindow* parent = nullptr);
+	~PopupWindow() override;
 	QQmlListProperty<QObject> data();
 	QsPopupAnchor* anchor() const { return m_anchor; }
 	bool grabFocus() const { return m_grabFocus; }
@@ -569,15 +593,22 @@ public:
 	void setImplicitWidth(int w);
 	int implicitHeight() const { return m_implicitHeight; }
 	void setImplicitHeight(int h);
-	void reposition();
+	void reposition(bool activateIfGrab = false);
+	bool containsGlobalScreenPoint(int sx, int sy) const;
+	bool isGrabActive() const { return m_grabFocus && isVisible() && m_grabArmed; }
+	quint64 grabGeneration() const { return m_grabGen; }
+	Q_INVOKABLE void dismissFromGrab(quint64 expectedGen = 0);
 signals:
 	void layoutChanged();
 protected:
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:
+	void syncGrabRegistration();
 	QsPopupAnchor* m_anchor = nullptr;
 	bool m_grabFocus = false;
+	bool m_grabArmed = false;
+	quint64 m_grabGen = 0;
 	int m_implicitWidth = 300;
 	int m_implicitHeight = 200;
 	QList<QObject*> m_nonVisual;
@@ -929,13 +960,16 @@ class DesktopEntriesSingleton : public QObject {
 	Q_PROPERTY(ObjectModel* applications READ applications CONSTANT)
 public:
 	explicit DesktopEntriesSingleton(QObject* parent = nullptr);
+	static DesktopEntriesSingleton* instance();
 	ObjectModel* applications() const { return m_apps; }
 	Q_INVOKABLE QVariant byId(const QString& id) const;
 	Q_INVOKABLE QVariant heuristicLookup(const QString& query) const;
+	QString iconTargetForQuery(const QString& query) const;
 private:
 	void scanWindowsApps();
 	ObjectModel* m_apps = nullptr;
 	QList<DesktopEntry*> m_entries;
+	mutable QHash<QString, DesktopEntry*> m_dynamicEntries;
 };
 
 class UPowerDevice : public QObject {

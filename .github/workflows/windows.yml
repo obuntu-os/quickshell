@@ -54,7 +54,7 @@ jobs:
           .\dist\windows\quickshell.exe --version
           .\dist\windows\qs.exe --version
           $qsDir = "obuntu-qml-src\overlay\usr\share\obuntu\quickshell"
-          foreach ($f in @("security-center.qml", "shell.qml", "Late.qml", "center.qml", "setup-gui.qml", "overlays/PolkitPrompt.qml", "overlays/MenuOverlay.qml", "overlays/ClipboardOverlay.qml", "overlays/AiOverlay.qml", "overlays/AiHubOverlay.qml", "overlays/ExposeOverlay.qml", "panels/QuickPanel.qml", "panels/NotifyCenter.qml", "panels/BarPanel.qml", "panels/ShortcutsPanel.qml")) {
+          foreach ($f in @("security-center.qml", "shell.qml", "Late.qml", "center.qml", "setup-gui.qml", "overlays/ComputerOverlay.qml", "overlays/PolkitPrompt.qml", "overlays/MenuOverlay.qml", "overlays/AppGrid.qml", "overlays/DesktopMenu.qml", "overlays/ClipboardOverlay.qml", "overlays/AiOverlay.qml", "overlays/AiHubOverlay.qml", "overlays/ExposeOverlay.qml", "overlays/Osd.qml", "overlays/SnapOverlay.qml", "overlays/DictateHud.qml", "overlays/FormOverlay.qml", "overlays/SharePicker.qml", "overlays/CaptureOverlay.qml", "overlays/HotCornersOverlay.qml", "overlays/Screensaver.qml", "panels/TopBar.qml", "panels/Dock.qml", "panels/DockPreview.qml", "panels/QuickPanel.qml", "panels/NotifyCenter.qml", "panels/BarPanel.qml", "panels/ShortcutsPanel.qml", "panels/PilotPanel.qml", "panels/VoiceProfiles.qml", "controls/PopupDismiss.qml", "controls/BarTip.qml")) {
             Write-Host "Checking real Obuntu QML: $f"
             .\dist\windows\quickshell.exe --check-qml (Join-Path $qsDir $f)
           }
