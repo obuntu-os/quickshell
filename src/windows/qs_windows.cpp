@@ -63,6 +63,9 @@ QMutex g_iconCacheMutex;
 QHash<QString, QImage> g_iconCache;
 QHash<QString, QString> g_runningExeByAppId;
 QPoint g_desktopClickPos;
+int g_desktopClickPhysX = 0;
+int g_desktopClickPhysY = 0;
+bool g_desktopClickHasPhys = false;
 qint64 g_desktopClickMs = 0;
 
 QList<IpcHandler*>& ipcRegistry() {
@@ -2703,13 +2706,44 @@ void PopupWindow::reposition(bool activateIfGrab) {
 	const int h = qMax(1, m_implicitHeight);
 	int x = base.x();
 	int y = base.y();
+	bool usedPhysDesktopCursor = false;
+	int physX = 0, physY = 0, physW = 0, physH = 0;
 	if (auto* pw = qobject_cast<PanelWindow*>(m_anchor->window())) {
 		if (pw->layerNamespace() == QStringLiteral("obuntu-desktop")) {
 			const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-			if (g_desktopClickMs > 0 && (nowMs - g_desktopClickMs) < 1500) {
-				if (QScreen* cursorSc = QGuiApplication::screenAt(g_desktopClickPos)) sc = cursorSc;
-				x = g_desktopClickPos.x();
-				y = g_desktopClickPos.y();
+			if (g_desktopClickMs > 0 && (nowMs - g_desktopClickMs) < 2000) {
+#ifdef _WIN32
+				if (g_desktopClickHasPhys) {
+					POINT pt{ g_desktopClickPhysX, g_desktopClickPhysY };
+					HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+					MONITORINFO mi{};
+					mi.cbSize = sizeof(mi);
+					if (hMon && GetMonitorInfoW(hMon, &mi)) {
+						if (QScreen* cursorSc = QGuiApplication::screenAt(g_desktopClickPos)) sc = cursorSc;
+						const qreal dpr = sc ? sc->devicePixelRatio() : devicePixelRatio();
+						physW = qMax(1, static_cast<int>(std::lround(w * dpr)));
+						physH = qMax(1, static_cast<int>(std::lround(h * dpr)));
+						const int padX = static_cast<int>(std::lround(6 * dpr));
+						const int padTop = static_cast<int>(std::lround(26 * dpr));
+						const int padBot = static_cast<int>(std::lround(46 * dpr));
+						const int minX = mi.rcMonitor.left + padX;
+						const int maxX = qMax(minX, static_cast<int>(mi.rcMonitor.right) - physW - padX);
+						const int minY = mi.rcMonitor.top + padTop;
+						const int maxY = qMax(minY, static_cast<int>(mi.rcMonitor.bottom) - physH - padBot);
+						physX = qBound(minX, static_cast<int>(pt.x), maxX);
+						physY = qBound(minY, static_cast<int>(pt.y), maxY);
+						const QRect sg = sc ? sc->geometry() : QRect(0, 0, 1920, 1080);
+						x = sg.left() + static_cast<int>(std::lround((physX - mi.rcMonitor.left) / dpr));
+						y = sg.top() + static_cast<int>(std::lround((physY - mi.rcMonitor.top) / dpr));
+						usedPhysDesktopCursor = true;
+					}
+				}
+#endif
+				if (!usedPhysDesktopCursor) {
+					if (QScreen* cursorSc = QGuiApplication::screenAt(g_desktopClickPos)) sc = cursorSc;
+					x = g_desktopClickPos.x();
+					y = g_desktopClickPos.y();
+				}
 			} else if (sc) {
 				const QRect sg = sc->geometry();
 				x = sg.left() + (sg.width() - w) / 2;
@@ -2717,7 +2751,7 @@ void PopupWindow::reposition(bool activateIfGrab) {
 			}
 		}
 	}
-	if (sc) {
+	if (!usedPhysDesktopCursor && sc) {
 		const QRect sg = sc->geometry();
 		x = qBound(sg.left() + 6, x, qMax(sg.left() + 6, sg.right() - w - 5));
 		y = qBound(sg.top() + 26, y, qMax(sg.top() + 26, sg.bottom() - h - 46));
@@ -2726,13 +2760,29 @@ void PopupWindow::reposition(bool activateIfGrab) {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (hwnd) {
+		if (!usedPhysDesktopCursor) {
+			const qreal dpr = sc ? sc->devicePixelRatio() : devicePixelRatio();
+			const QRect sg = sc ? sc->geometry() : QRect(0, 0, 1920, 1080);
+			HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+			MONITORINFO mi{};
+			mi.cbSize = sizeof(mi);
+			int monLeft = 0, monTop = 0;
+			if (hMon && GetMonitorInfoW(hMon, &mi)) {
+				monLeft = mi.rcMonitor.left;
+				monTop = mi.rcMonitor.top;
+			}
+			physX = monLeft + static_cast<int>(std::lround((x - sg.left()) * dpr));
+			physY = monTop + static_cast<int>(std::lround((y - sg.top()) * dpr));
+			physW = qMax(1, static_cast<int>(std::lround(w * dpr)));
+			physH = qMax(1, static_cast<int>(std::lround(h * dpr)));
+		}
 		LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 		ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 		if (!m_grabFocus) ex |= WS_EX_NOACTIVATE;
 		else ex &= ~WS_EX_NOACTIVATE;
 		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-		             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | ((activateIfGrab && m_grabFocus) ? 0 : SWP_NOACTIVATE));
+		SetWindowPos(hwnd, HWND_TOPMOST, physX, physY, physW, physH,
+		             SWP_FRAMECHANGED | ((activateIfGrab && m_grabFocus) ? 0 : SWP_NOACTIVATE));
 		if (activateIfGrab && m_grabFocus) {
 			forceWin32Foreground(hwnd);
 			requestActivate();
@@ -2756,6 +2806,9 @@ void PopupWindow::showEvent(QShowEvent* ev) {
 	QQuickWindow::showEvent(ev);
 	syncGrabRegistration();
 	reposition(m_grabFocus);
+	QTimer::singleShot(0, this, [this]() {
+		if (isVisible()) reposition(false);
+	});
 }
 
 void PopupWindow::hideEvent(QHideEvent* ev) {
@@ -4960,9 +5013,19 @@ void QsIpcServer::start(const QString& pipeName) {
 				if (target == QStringLiteral("shell") && fn == QStringLiteral("desktopMenu")) {
 					if (args.contains(QStringLiteral("cursor"))) {
 						g_desktopClickPos = QCursor::pos();
+						g_desktopClickHasPhys = false;
+#ifdef _WIN32
+						POINT pt{};
+						if (GetCursorPos(&pt)) {
+							g_desktopClickPhysX = pt.x;
+							g_desktopClickPhysY = pt.y;
+							g_desktopClickHasPhys = true;
+						}
+#endif
 						g_desktopClickMs = QDateTime::currentMSecsSinceEpoch();
 					} else {
 						g_desktopClickMs = 0;
+						g_desktopClickHasPhys = false;
 					}
 				}
 				bool ok = false;
