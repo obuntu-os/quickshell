@@ -26,6 +26,7 @@ target_link_libraries(quickshell PRIVATE
 	Qt6::QuickLayouts
 	Qt6::Network
 	user32
+	gdi32
 	shell32
 	dwmapi
 	ole32

@@ -276,10 +276,14 @@ class HyprlandFocusGrab : public QObject {
 	Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
 public:
 	explicit HyprlandFocusGrab(QObject* parent = nullptr);
+	~HyprlandFocusGrab() override;
 	QVariantList windows() const { return m_windows; }
 	void setWindows(const QVariantList& w) { m_windows = w; emit windowsChanged(); }
 	bool active() const { return m_active; }
 	void setActive(bool a);
+	bool containsGlobalScreenPoint(int sx, int sy) const;
+	bool hasForegroundWindow() const;
+	Q_INVOKABLE void dismissFromHook();
 signals:
 	void windowsChanged();
 	void activeChanged();
@@ -292,31 +296,40 @@ private:
 	bool m_armed = false;
 };
 
-class ScreencopyView : public QQuickItem {
+class ScreencopyView : public QQuickPaintedItem {
 	Q_OBJECT
 	Q_PROPERTY(QVariant captureSource READ captureSource WRITE setCaptureSource NOTIFY changed)
 	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY changed)
 	Q_PROPERTY(bool paintCursor READ paintCursor WRITE setPaintCursor NOTIFY changed)
 	Q_PROPERTY(QSizeF constraintSize READ constraintSize WRITE setConstraintSize NOTIFY changed)
-	Q_PROPERTY(bool hasContent READ hasContent CONSTANT)
-	Q_PROPERTY(QSize sourceSize READ sourceSize CONSTANT)
+	Q_PROPERTY(bool hasContent READ hasContent NOTIFY changed)
+	Q_PROPERTY(QSize sourceSize READ sourceSize NOTIFY changed)
 public:
-	explicit ScreencopyView(QQuickItem* parent = nullptr) : QQuickItem(parent) {}
+	explicit ScreencopyView(QQuickItem* parent = nullptr);
+	~ScreencopyView() override;
 	QVariant captureSource() const { return m_src; }
-	void setCaptureSource(const QVariant& s) { m_src = s; emit changed(); }
+	void setCaptureSource(const QVariant& s);
 	bool live() const { return m_live; }
-	void setLive(bool v) { m_live = v; emit changed(); }
+	void setLive(bool v);
 	bool paintCursor() const { return m_cursor; }
 	void setPaintCursor(bool v) { m_cursor = v; emit changed(); }
 	QSizeF constraintSize() const { return m_constraintSize; }
 	void setConstraintSize(const QSizeF& sz) { if (m_constraintSize != sz) { m_constraintSize = sz; emit changed(); } }
-	bool hasContent() const { return false; }
-	QSize sourceSize() const { return QSize(0, 0); }
+	bool hasContent() const { return !m_frame.isNull(); }
+	QSize sourceSize() const { return m_sourceSize; }
+	Q_INVOKABLE void captureFrame();
+	void paint(QPainter* painter) override;
+protected:
+	void itemChange(ItemChange change, const ItemChangeData& value) override;
 signals:
 	void changed();
 private:
+	void updateCaptureTimer();
 	QVariant m_src;
 	QSizeF m_constraintSize;
+	QImage m_frame;
+	QSize m_sourceSize;
+	QTimer m_timer;
 	bool m_live = false;
 	bool m_cursor = false;
 };
@@ -371,7 +384,7 @@ public:
 	int exclusionMode() const { return m_excl; }
 	void setExclusionMode(int v);
 	QString ns() const { return m_ns; }
-	void setNs(const QString& v) { if (m_ns != v) { m_ns = v; emit changed(); } }
+	void setNs(const QString& v);
 signals:
 	void changed();
 private:
@@ -428,6 +441,8 @@ public:
 	void setImplicitHeight(int h);
 	QsRegion* mask() const { return m_mask; }
 	void setMask(QsRegion* r) { m_mask = r; emit layoutChanged(); }
+	void setLayerNamespace(const QString& ns);
+	QString layerNamespace() const { return m_layerNs; }
 	void syncGeometry();
 signals:
 	void qsScreenChanged();
@@ -450,6 +465,7 @@ private:
 	int m_implicitWidth = 0;
 	int m_implicitHeight = 0;
 	bool m_appbarRegistered = false;
+	QString m_layerNs;
 	QList<QObject*> m_nonVisual;
 };
 
@@ -548,7 +564,7 @@ public:
 	QQmlListProperty<QObject> data();
 	QsPopupAnchor* anchor() const { return m_anchor; }
 	bool grabFocus() const { return m_grabFocus; }
-	void setGrabFocus(bool g) { if (m_grabFocus != g) { m_grabFocus = g; emit layoutChanged(); } }
+	void setGrabFocus(bool g);
 	int implicitWidth() const { return m_implicitWidth; }
 	void setImplicitWidth(int w);
 	int implicitHeight() const { return m_implicitHeight; }

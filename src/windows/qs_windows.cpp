@@ -841,11 +841,94 @@ void LazyLoader::loadNow() {
 }
 
 // ============================================================================
-// HyprlandFocusGrab (Emits cleared() when user clicks outside popup/to another app)
+// HyprlandFocusGrab (Real Win32 WH_MOUSE_LL + WH_KEYBOARD_LL outside-click & Escape dismissal)
 // ============================================================================
+#ifdef _WIN32
+namespace {
+
+QList<HyprlandFocusGrab*> g_activeGrabs;
+HHOOK g_mouseHook = nullptr;
+HHOOK g_keyHook = nullptr;
+
+LRESULT CALLBACK focusGrabMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+	if (nCode == HC_ACTION
+	    && (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)) {
+		const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+		if (ms && !g_activeGrabs.isEmpty()) {
+			const auto grabs = g_activeGrabs;
+			for (auto* g : grabs) {
+				if (g && g->active() && !g->containsGlobalScreenPoint(ms->pt.x, ms->pt.y)) {
+					QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection);
+				}
+			}
+		}
+	}
+	return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
+LRESULT CALLBACK focusGrabKeyProc(int nCode, WPARAM wParam, LPARAM lParam) {
+	if (nCode == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+		const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+		if (kb && kb->vkCode == VK_ESCAPE && !g_activeGrabs.isEmpty()) {
+			const auto grabs = g_activeGrabs;
+			for (auto* g : grabs) {
+				if (g && g->active()) {
+					// If the popup doesn't hold Win32 focus, dismiss immediately; if it does hold focus,
+					// let QML's own Escape handler run first and dismiss 60ms later only if still open!
+					if (!g->hasForegroundWindow()) {
+						QMetaObject::invokeMethod(g, "dismissFromHook", Qt::QueuedConnection);
+					} else {
+						QTimer::singleShot(60, g, [g]() {
+							if (g->active()) g->dismissFromHook();
+						});
+					}
+				}
+			}
+		}
+	}
+	return CallNextHookEx(g_keyHook, nCode, wParam, lParam);
+}
+
+void syncFocusGrabHooks() {
+	if (!g_activeGrabs.isEmpty()) {
+		if (!g_mouseHook) g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, focusGrabMouseProc, nullptr, 0);
+		if (!g_keyHook) g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, focusGrabKeyProc, nullptr, 0);
+	} else {
+		if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
+		if (g_keyHook) { UnhookWindowsHookEx(g_keyHook); g_keyHook = nullptr; }
+	}
+}
+
+void forceWin32Foreground(HWND hwnd) {
+	if (!hwnd) return;
+	HWND fg = GetForegroundWindow();
+	DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+	DWORD myTid = GetCurrentThreadId();
+	bool attached = false;
+	if (fgTid && fgTid != myTid) {
+		attached = AttachThreadInput(fgTid, myTid, TRUE) != 0;
+	}
+	BringWindowToTop(hwnd);
+	SetForegroundWindow(hwnd);
+	SetFocus(hwnd);
+	if (attached) {
+		AttachThreadInput(fgTid, myTid, FALSE);
+	}
+}
+
+} // namespace
+#endif
+
 HyprlandFocusGrab::HyprlandFocusGrab(QObject* parent) : QObject(parent) {
 	connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, &HyprlandFocusGrab::onAppStateOrFocusChanged);
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, &HyprlandFocusGrab::onAppStateOrFocusChanged);
+}
+
+HyprlandFocusGrab::~HyprlandFocusGrab() {
+#ifdef _WIN32
+	g_activeGrabs.removeAll(this);
+	syncFocusGrabHooks();
+#endif
 }
 
 void HyprlandFocusGrab::setActive(bool a) {
@@ -853,9 +936,17 @@ void HyprlandFocusGrab::setActive(bool a) {
 	m_active = a;
 	m_armed = false;
 	emit activeChanged();
+#ifdef _WIN32
 	if (a) {
-		// Short grace delay so the popup's own SetForegroundWindow settles before arming dismiss
-		QTimer::singleShot(180, this, [this]() {
+		if (!g_activeGrabs.contains(this)) g_activeGrabs.append(this);
+	} else {
+		g_activeGrabs.removeAll(this);
+	}
+	syncFocusGrabHooks();
+#endif
+	if (a) {
+		// Short grace delay so the click that opened the popup finishes before arming outside-click dismiss
+		QTimer::singleShot(140, this, [this]() {
 			if (m_active) m_armed = true;
 		});
 	}
@@ -871,6 +962,51 @@ bool HyprlandFocusGrab::isAllowedWindow(QWindow* w) const {
 	return false;
 }
 
+bool HyprlandFocusGrab::containsGlobalScreenPoint(int sx, int sy) const {
+#ifdef _WIN32
+	if (!m_armed) return true; // Inside grace window of opening click
+	for (const QVariant& v : m_windows) {
+		auto* w = qobject_cast<QWindow*>(v.value<QObject*>());
+		if (!w || !w->isVisible()) continue;
+		// Skip the full-screen PopupDismiss catcher backdrop so clicking outside the popup dismisses cleanly!
+		if (auto* pw = qobject_cast<PanelWindow*>(w)) {
+			if (pw->layerNamespace() == QStringLiteral("obuntu-panel-backdrop")) continue;
+		}
+		HWND hwnd = reinterpret_cast<HWND>(w->winId());
+		if (!hwnd) continue;
+		RECT rc{};
+		if (GetWindowRect(hwnd, &rc)) {
+			if (sx >= rc.left && sx < rc.right && sy >= rc.top && sy < rc.bottom) {
+				return true;
+			}
+		}
+	}
+#else
+	Q_UNUSED(sx);
+	Q_UNUSED(sy);
+#endif
+	return false;
+}
+
+bool HyprlandFocusGrab::hasForegroundWindow() const {
+#ifdef _WIN32
+	HWND fg = GetForegroundWindow();
+	if (!fg) return false;
+	for (const QVariant& v : m_windows) {
+		auto* w = qobject_cast<QWindow*>(v.value<QObject*>());
+		if (!w || !w->isVisible()) continue;
+		if (reinterpret_cast<HWND>(w->winId()) == fg) return true;
+	}
+#endif
+	return false;
+}
+
+void HyprlandFocusGrab::dismissFromHook() {
+	if (!m_active || !m_armed) return;
+	m_armed = false;
+	emit cleared();
+}
+
 void HyprlandFocusGrab::onAppStateOrFocusChanged() {
 	if (!m_active || !m_armed) return;
 	if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
@@ -883,6 +1019,125 @@ void HyprlandFocusGrab::onAppStateOrFocusChanged() {
 		m_armed = false;
 		emit cleared();
 	}
+}
+
+// ============================================================================
+// ScreencopyView (Real Win32 PrintWindow live window thumbnail for DockPreview & Expose)
+// ============================================================================
+ScreencopyView::ScreencopyView(QQuickItem* parent) : QQuickPaintedItem(parent) {
+	setRenderTarget(QQuickPaintedItem::FramebufferObject);
+	setAntialiasing(true);
+	connect(&m_timer, &QTimer::timeout, this, &ScreencopyView::captureFrame);
+}
+
+ScreencopyView::~ScreencopyView() {
+	m_timer.stop();
+}
+
+void ScreencopyView::setCaptureSource(const QVariant& s) {
+	m_src = s;
+	emit changed();
+	if (isVisible()) {
+		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
+	}
+	updateCaptureTimer();
+}
+
+void ScreencopyView::setLive(bool v) {
+	if (m_live == v) return;
+	m_live = v;
+	emit changed();
+	updateCaptureTimer();
+	if (v && isVisible()) {
+		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
+	}
+}
+
+void ScreencopyView::itemChange(ItemChange change, const ItemChangeData& value) {
+	QQuickPaintedItem::itemChange(change, value);
+	if (change == ItemVisibleHasChanged) {
+		if (!value.boolValue) {
+			m_timer.stop();
+			if (!m_frame.isNull()) {
+				m_frame = QImage();
+				emit changed();
+			}
+		} else {
+			QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
+			updateCaptureTimer();
+		}
+	}
+}
+
+void ScreencopyView::updateCaptureTimer() {
+	if (m_live && isVisible() && m_src.isValid()) {
+		if (!m_timer.isActive()) m_timer.start(500);
+	} else {
+		m_timer.stop();
+	}
+}
+
+void ScreencopyView::captureFrame() {
+#ifdef _WIN32
+	if (!isVisible()) return;
+	auto* top = qobject_cast<HyprToplevel*>(m_src.value<QObject*>());
+	if (!top) return;
+	bool ok = false;
+	const qulonglong rawH = top->address().toULongLong(&ok, 16);
+	if (!ok || !rawH) return;
+	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(rawH));
+	if (!IsWindow(hwnd) || IsIconic(hwnd)) return;
+
+	RECT rc{};
+	if (!GetWindowRect(hwnd, &rc)) return;
+	const int srcW = rc.right - rc.left;
+	const int srcH = rc.bottom - rc.top;
+	if (srcW < 8 || srcH < 8 || srcW > 8192 || srcH > 8192) return;
+
+	HDC screenDc = GetDC(nullptr);
+	if (!screenDc) return;
+	HDC memDc = CreateCompatibleDC(screenDc);
+	BITMAPINFO bmi{};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = srcW;
+	bmi.bmiHeader.biHeight = -srcH; // top-down DIB
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+	void* bits = nullptr;
+	HBITMAP bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+	bool captured = false;
+	if (bmp && bits) {
+		HGDIOBJ old = SelectObject(memDc, bmp);
+		// PW_RENDERFULLCONTENT (0x2) captures D3D11/Chromium/Electron/GPUI windows cleanly!
+		captured = PrintWindow(hwnd, memDc, 0x00000002) != 0;
+		if (!captured) captured = PrintWindow(hwnd, memDc, 0) != 0;
+		if (captured) {
+			QImage full(reinterpret_cast<const uchar*>(bits), srcW, srcH, srcW * 4, QImage::Format_ARGB32);
+			// Downscale immediately to thumbnail resolution to keep GPU texture memory tiny (<360 KB)
+			const int maxW = m_constraintSize.width() > 32 ? static_cast<int>(m_constraintSize.width()) : 352;
+			const int maxH = m_constraintSize.height() > 32 ? static_cast<int>(m_constraintSize.height()) : 256;
+			m_frame = full.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+			m_sourceSize = QSize(srcW, srcH);
+			setImplicitSize(srcW, srcH);
+		}
+		SelectObject(memDc, old);
+		DeleteObject(bmp);
+	}
+	DeleteDC(memDc);
+	ReleaseDC(nullptr, screenDc);
+
+	if (captured) {
+		emit changed();
+		update();
+	}
+#endif
+}
+
+void ScreencopyView::paint(QPainter* painter) {
+	if (!painter || m_frame.isNull()) return;
+	painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+	painter->drawImage(boundingRect(), m_frame);
 }
 
 // ============================================================================
@@ -953,6 +1208,16 @@ void WlrLayershellAttached::setExclusionMode(int v) {
 		emit changed();
 		if (auto* pw = qobject_cast<PanelWindow*>(parent())) {
 			pw->setExclusionMode(v);
+		}
+	}
+}
+
+void WlrLayershellAttached::setNs(const QString& v) {
+	if (m_ns != v) {
+		m_ns = v;
+		emit changed();
+		if (auto* pw = qobject_cast<PanelWindow*>(parent())) {
+			pw->setLayerNamespace(v);
 		}
 	}
 }
@@ -1039,6 +1304,13 @@ void PanelWindow::setImplicitHeight(int h) {
 	}
 }
 
+void PanelWindow::setLayerNamespace(const QString& ns) {
+	if (m_layerNs != ns) {
+		m_layerNs = ns;
+		if (isVisible()) applyWin32PanelFlags();
+	}
+}
+
 void PanelWindow::syncGeometry() {
 	// Never allocate a native HWND / D3D11 surface for hidden overlays!
 	if (!isVisible()) return;
@@ -1046,10 +1318,9 @@ void PanelWindow::syncGeometry() {
 	if (!sc) return;
 	QRect sg = sc->geometry();
 
-	// Fullscreen backdrop (`PopupDismiss.catcher`) with ExclusionMode::Normal leaves TopBar & Dock clickable
-	const bool fullScreenBackdrop = m_anchors->top() && m_anchors->bottom() && m_anchors->left() && m_anchors->right()
-		&& m_exclusionMode == ExclusionMode::Normal && m_exclusiveZone == 0;
-	if (fullScreenBackdrop) {
+	// Every non-exclusive Normal-exclusion layer (QuickPanel, BarPanel, NotifyCenter, PopupDismiss catcher)
+	// lays out INSIDE the usable area below the 24px TopBar & above the 44px Dock — matching Wayland layer-shell!
+	if (m_exclusiveZone == 0 && m_exclusionMode == ExclusionMode::Normal && m_aboveWindows) {
 		sg.adjust(0, 24, 0, -44);
 	}
 
@@ -1071,6 +1342,14 @@ void PanelWindow::syncGeometry() {
 	if (m_anchors->top() && !m_anchors->bottom()) y = sg.top() + m_margins->top();
 	else if (m_anchors->bottom() && !m_anchors->top()) y = sg.bottom() - h - m_margins->bottom() + 1;
 	else if (m_anchors->top() && m_anchors->bottom()) y = sg.top() + m_margins->top();
+
+	// Keep floating/dropdown panels inside the screen bounds
+	if (m_exclusiveZone == 0 && !(m_anchors->left() && m_anchors->right())) {
+		x = qBound(sg.left(), x, qMax(sg.left(), sg.right() - w + 1));
+	}
+	if (m_exclusiveZone == 0 && !(m_anchors->top() && m_anchors->bottom())) {
+		y = qBound(sg.top(), y, qMax(sg.top(), sg.bottom() - h + 1));
+	}
 
 	QRect target(x, y, w, h);
 	if (geometry() != target) {
@@ -1095,16 +1374,30 @@ void PanelWindow::applyWin32PanelFlags() {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (!hwnd) return;
+	const bool isBackdrop = (m_layerNs == QStringLiteral("obuntu-panel-backdrop"));
 	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-	ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-	if (!m_focusable) ex |= WS_EX_NOACTIVATE;
-	else ex &= ~WS_EX_NOACTIVATE;
+	ex |= WS_EX_TOOLWINDOW;
+	if (m_aboveWindows && !isBackdrop) {
+		ex |= WS_EX_TOPMOST;
+	} else {
+		ex &= ~WS_EX_TOPMOST;
+	}
+	if (isBackdrop) {
+		// Real WH_MOUSE_LL in HyprlandFocusGrab handles all outside clicks natively; never let the transparent
+		// backdrop sit on top of QuickPanel or swallow clicks!
+		ex |= WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+	} else {
+		ex &= ~WS_EX_TRANSPARENT;
+		if (!m_focusable) ex |= WS_EX_NOACTIVATE;
+		else ex &= ~WS_EX_NOACTIVATE;
+	}
 	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
 	UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-	if (!m_focusable) swpFlags |= SWP_NOACTIVATE;
-	SetWindowPos(hwnd, m_aboveWindows ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0, swpFlags);
-	if (m_focusable && isVisible()) {
-		SetForegroundWindow(hwnd);
+	if (!m_focusable || isBackdrop) swpFlags |= SWP_NOACTIVATE;
+	HWND insertAfter = (!m_aboveWindows || isBackdrop) ? HWND_BOTTOM : HWND_TOPMOST;
+	SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0, swpFlags);
+	if (m_focusable && !isBackdrop && isVisible()) {
+		forceWin32Foreground(hwnd);
 		requestActivate();
 	}
 #endif
@@ -1198,15 +1491,24 @@ void FloatingWindow::hideEvent(QHideEvent* ev) {
 }
 
 // ============================================================================
-// PopupWindow
+// PopupWindow (Non-focus-stealing tooltips/previews + screen-clamped positioning)
 // ============================================================================
 PopupWindow::PopupWindow(QWindow* parent)
 	: QQuickWindow(parent), m_anchor(new QsPopupAnchor(this)) {
-	setFlags(Qt::FramelessWindowHint | Qt::Popup | Qt::WindowStaysOnTopHint);
+	setFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
 	setColor(Qt::transparent);
 	setPersistentSceneGraph(false);
 	setPersistentGraphics(false);
 	connect(m_anchor, &QsPopupAnchor::changed, this, &PopupWindow::reposition);
+}
+
+void PopupWindow::setGrabFocus(bool g) {
+	if (m_grabFocus == g) return;
+	m_grabFocus = g;
+	Qt::WindowFlags fl = Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint;
+	if (!m_grabFocus) fl |= Qt::WindowDoesNotAcceptFocus;
+	setFlags(fl);
+	emit layoutChanged();
 }
 
 QQmlListProperty<QObject> PopupWindow::data() {
@@ -1215,26 +1517,54 @@ QQmlListProperty<QObject> PopupWindow::data() {
 
 void PopupWindow::setImplicitWidth(int w) {
 	m_implicitWidth = qMax(1, w);
-	if (isVisible()) resize(m_implicitWidth, m_implicitHeight);
+	if (isVisible()) reposition();
 	emit layoutChanged();
 }
 
 void PopupWindow::setImplicitHeight(int h) {
 	m_implicitHeight = qMax(1, h);
-	if (isVisible()) resize(m_implicitWidth, m_implicitHeight);
+	if (isVisible()) reposition();
 	emit layoutChanged();
 }
 
 void PopupWindow::reposition() {
 	if (!isVisible()) return;
 	QPoint base(100, 32);
+	QScreen* sc = QGuiApplication::primaryScreen();
 	if (m_anchor->item() && m_anchor->item()->window()) {
+		if (m_anchor->item()->window()->screen()) sc = m_anchor->item()->window()->screen();
 		QPointF pt = m_anchor->item()->mapToGlobal(QPointF(m_anchor->rect()->x(), m_anchor->rect()->y()));
 		base = pt.toPoint();
 	} else if (m_anchor->window()) {
+		if (m_anchor->window()->screen()) sc = m_anchor->window()->screen();
 		base = m_anchor->window()->position() + QPoint(static_cast<int>(m_anchor->rect()->x()), static_cast<int>(m_anchor->rect()->y()));
 	}
-	setGeometry(base.x(), base.y(), qMax(1, m_implicitWidth), qMax(1, m_implicitHeight));
+	const int w = qMax(1, m_implicitWidth);
+	const int h = qMax(1, m_implicitHeight);
+	int x = base.x();
+	int y = base.y();
+	if (sc) {
+		const QRect sg = sc->geometry();
+		x = qBound(sg.left() + 6, x, qMax(sg.left() + 6, sg.right() - w - 5));
+		y = qBound(sg.top() + 4, y, qMax(sg.top() + 4, sg.bottom() - h - 5));
+	}
+	setGeometry(x, y, w, h);
+#ifdef _WIN32
+	HWND hwnd = reinterpret_cast<HWND>(winId());
+	if (hwnd) {
+		LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+		if (!m_grabFocus) ex |= WS_EX_NOACTIVATE;
+		else ex &= ~WS_EX_NOACTIVATE;
+		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+		             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (m_grabFocus ? 0 : SWP_NOACTIVATE));
+		if (m_grabFocus) {
+			forceWin32Foreground(hwnd);
+			requestActivate();
+		}
+	}
+#endif
 }
 
 void PopupWindow::showEvent(QShowEvent* ev) {
