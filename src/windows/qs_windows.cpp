@@ -660,6 +660,8 @@ QString formatSockaddrIp(const SOCKADDR* sa) {
 	return {};
 }
 
+void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp);
+
 QByteArray buildWinNetInfoActiveJson() {
 	QJsonObject out;
 	out.insert(QStringLiteral("ok"), false);
@@ -3404,10 +3406,30 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 8. Native in-process `hyprctl -j clients` (MenuOverlay open windows list)
+	// 8. Native in-process `hyprctl -j clients` & `hyprctl -j activeworkspace` (MenuOverlay & ExposeOverlay)
 	if (joined.contains(QStringLiteral("hyprctl -j clients"))) {
 		const QByteArray clients = g_hyprInstance ? g_hyprInstance->buildClientsJson() : QByteArray("[]\n");
 		finishBuiltinImmediate(clients);
+		return true;
+	}
+	if (joined.contains(QStringLiteral("hyprctl -j activeworkspace"))) {
+		int wsId = 1;
+		QString wsName = QStringLiteral("1");
+		QString monName = QStringLiteral("DISPLAY1");
+		if (g_hyprInstance) {
+			if (auto* fw = g_hyprInstance->focusedWorkspace()) {
+				wsId = fw->id();
+				wsName = fw->name();
+			}
+			if (auto* fm = g_hyprInstance->focusedMonitor()) {
+				monName = fm->name();
+			}
+		}
+		QJsonObject o;
+		o.insert(QStringLiteral("id"), wsId);
+		o.insert(QStringLiteral("name"), wsName);
+		o.insert(QStringLiteral("monitor"), monName);
+		finishBuiltinImmediate(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n");
 		return true;
 	}
 
@@ -3814,6 +3836,109 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
+	// 19b. Native Win32 Live Network Info & Async ICMP Ping (`obuntu-netinfo active` / `ping <host>`)
+	if (first == QStringLiteral("obuntu-netinfo")) {
+		const QString sub = m_command.value(1);
+		if (sub == QStringLiteral("active")) {
+			finishBuiltinImmediate(buildWinNetInfoActiveJson());
+			return true;
+		}
+		if (sub == QStringLiteral("ping")) {
+			const QString host = m_command.value(2, QStringLiteral("1.1.1.1"));
+			QPointer<QsProcess> self(this);
+			emit started();
+			QThreadPool::globalInstance()->start([self, host]() {
+				const QByteArray res = runWinIcmpPingJson(host);
+				QMetaObject::invokeMethod(qGuiApp, [self, res]() {
+					if (!self || !self->running()) return;
+					self->emitStdoutBytes(res, true);
+					self->m_running = false;
+					emit self->runningChanged();
+					emit self->exited(0, 0);
+				}, Qt::QueuedConnection);
+			});
+			return true;
+		}
+	}
+
+	// 19c. Native Win32 Displays & Refresh Rate (`obuntu-display state` / `set`)
+	if (first == QStringLiteral("obuntu-display")) {
+		const QString sub = m_command.value(1);
+		if (sub == QStringLiteral("state")) {
+			finishBuiltinImmediate(buildWinDisplayStateJson());
+			return true;
+		}
+		if (sub == QStringLiteral("set") && m_command.size() >= 4) {
+			const QString dev = m_command[2];
+			const int modeIdx = m_command.indexOf(QStringLiteral("--mode"));
+			if (modeIdx >= 0 && modeIdx + 1 < m_command.size()) {
+				const QRegularExpression re(QStringLiteral("^(\\d+)x(\\d+)(?:@(\\d+))?$"));
+				const auto m = re.match(m_command[modeIdx + 1]);
+				if (m.hasMatch()) {
+					DEVMODEW dm{};
+					dm.dmSize = sizeof(dm);
+					dm.dmPelsWidth = m.captured(1).toUInt();
+					dm.dmPelsHeight = m.captured(2).toUInt();
+					dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+					if (!m.captured(3).isEmpty()) {
+						dm.dmDisplayFrequency = m.captured(3).toUInt();
+						dm.dmFields |= DM_DISPLAYFREQUENCY;
+					}
+					std::wstring wdev = dev.toStdWString();
+					ChangeDisplaySettingsExW(wdev.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+				}
+			}
+			finishBuiltinImmediate(QByteArray());
+			return true;
+		}
+		finishBuiltinImmediate(QByteArray());
+		return true;
+	}
+
+	// 19d. Native Win32 Secure Boot, Windows Defender Malware Protection & AI Model RAM Headroom
+	if (first == QStringLiteral("obuntu-secureboot") && m_command.value(1) == QStringLiteral("status")) {
+		finishBuiltinImmediate(buildWinSecureBootJson());
+		return true;
+	}
+	if (first == QStringLiteral("obuntu-malware")) {
+		if (m_command.value(1) == QStringLiteral("status")) {
+			finishBuiltinImmediate(buildWinMalwareStatusJson());
+			return true;
+		}
+		if (m_command.value(1) == QStringLiteral("quarantine")) {
+			finishBuiltinImmediate(QByteArray("[]\n"));
+			return true;
+		}
+	}
+	if (first == QStringLiteral("obuntu-mem") && m_command.value(1) == QStringLiteral("status")) {
+		finishBuiltinImmediate(buildWinMemStatusJson());
+		return true;
+	}
+
+	// 19e. Native Windows 11 File Picker for `zenity --file-selection` (`QuickPanel -> Share / Taildrop`)
+	if (first == QStringLiteral("zenity") && m_command.contains(QStringLiteral("--file-selection"))) {
+		QString title = QStringLiteral("Choose a file");
+		for (const QString& a : m_command) {
+			if (a.startsWith(QStringLiteral("--title="))) title = a.mid(8);
+		}
+		QPointer<QsProcess> self(this);
+		emit started();
+		QTimer::singleShot(0, this, [self, title]() {
+			if (!self || !self->running()) return;
+			const QString picked = openNativeWinFileDialog(title);
+			if (!self || !self->running()) return;
+			if (!picked.isEmpty()) {
+				self->emitStdoutBytes((picked + QLatin1Char('\n')).toUtf8(), true);
+			} else {
+				self->emitStdoutBytes(QByteArray(), true);
+			}
+			self->m_running = false;
+			emit self->runningChanged();
+			emit self->exited(picked.isEmpty() ? 1 : 0, 0);
+		});
+		return true;
+	}
+
 	// 20. Direct shell snippets (Lock, Suspend, Reboot, Poweroff, AI Usage trigger, Pilot handback)
 	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
 	    && m_command.size() >= 3 && tryHandleDirectShellSnippet(m_command[2])) {
@@ -3983,6 +4108,25 @@ void FileView::attachWatch() {
 }
 
 void FileView::reload() {
+#ifdef _WIN32
+	// Virtual Linux sysfs network counters (`/sys/class/net/<ifIndex>/statistics/rx_bytes|tx_bytes`)
+	if (m_path.startsWith(QStringLiteral("/sys/class/net/"))
+	    && (m_path.endsWith(QStringLiteral("/statistics/rx_bytes"))
+	        || m_path.endsWith(QStringLiteral("/statistics/tx_bytes")))) {
+		const QStringList parts = m_path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+		if (parts.size() >= 5) {
+			const bool isTx = m_path.endsWith(QStringLiteral("tx_bytes"));
+			quint64 bytes = 0;
+			if (queryWinNetStatBytes(parts[3], isTx, bytes)) {
+				m_text = QString::number(bytes) + QLatin1Char('\n');
+				emit loaded();
+				return;
+			}
+		}
+		emit loadFailed(1);
+		return;
+	}
+#endif
 	const QString rp = resolvedPath();
 	if (rp.isEmpty()) return;
 	QFile f(rp);

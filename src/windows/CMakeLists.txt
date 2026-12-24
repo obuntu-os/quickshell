@@ -33,6 +33,8 @@ target_link_libraries(quickshell PRIVATE
 	uuid
 	wlanapi
 	iphlpapi
+	ws2_32
+	advapi32
 	psapi
 	powrprof
 )
