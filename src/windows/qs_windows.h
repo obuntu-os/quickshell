@@ -383,6 +383,7 @@ class PanelWindow : public QQuickWindow {
 	Q_PROPERTY(QsAnchors* anchors READ anchors CONSTANT)
 	Q_PROPERTY(QsMargins* margins READ margins CONSTANT)
 	Q_PROPERTY(int exclusiveZone READ exclusiveZone WRITE setExclusiveZone NOTIFY layoutChanged)
+	Q_PROPERTY(int exclusionMode READ exclusionMode WRITE setExclusionMode NOTIFY layoutChanged)
 	Q_PROPERTY(bool aboveWindows READ aboveWindows WRITE setAboveWindows NOTIFY layoutChanged)
 	Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY layoutChanged)
 	Q_PROPERTY(int implicitWidth READ implicitWidth WRITE setImplicitWidth NOTIFY layoutChanged)
@@ -398,6 +399,8 @@ public:
 	QsMargins* margins() const { return m_margins; }
 	int exclusiveZone() const { return m_exclusiveZone; }
 	void setExclusiveZone(int z);
+	int exclusionMode() const { return m_exclusionMode; }
+	void setExclusionMode(int m) { if (m_exclusionMode != m) { m_exclusionMode = m; emit layoutChanged(); } }
 	bool aboveWindows() const { return m_aboveWindows; }
 	void setAboveWindows(bool v);
 	bool focusable() const { return m_focusable; }
@@ -423,6 +426,7 @@ private:
 	QsMargins* m_margins = nullptr;
 	QsRegion* m_mask = nullptr;
 	int m_exclusiveZone = 0;
+	int m_exclusionMode = ExclusionMode::Normal;
 	bool m_aboveWindows = true;
 	bool m_focusable = false;
 	int m_implicitWidth = 0;
@@ -517,12 +521,15 @@ class PopupWindow : public QQuickWindow {
 	Q_CLASSINFO("DefaultProperty", "data")
 	Q_PROPERTY(QQmlListProperty<QObject> data READ data)
 	Q_PROPERTY(QsPopupAnchor* anchor READ anchor CONSTANT)
+	Q_PROPERTY(bool grabFocus READ grabFocus WRITE setGrabFocus NOTIFY layoutChanged)
 	Q_PROPERTY(int implicitWidth READ implicitWidth WRITE setImplicitWidth NOTIFY layoutChanged)
 	Q_PROPERTY(int implicitHeight READ implicitHeight WRITE setImplicitHeight NOTIFY layoutChanged)
 public:
 	explicit PopupWindow(QWindow* parent = nullptr);
 	QQmlListProperty<QObject> data();
 	QsPopupAnchor* anchor() const { return m_anchor; }
+	bool grabFocus() const { return m_grabFocus; }
+	void setGrabFocus(bool g) { if (m_grabFocus != g) { m_grabFocus = g; emit layoutChanged(); } }
 	int implicitWidth() const { return m_implicitWidth; }
 	void setImplicitWidth(int w);
 	int implicitHeight() const { return m_implicitHeight; }
@@ -534,6 +541,7 @@ protected:
 	void showEvent(QShowEvent* ev) override;
 private:
 	QsPopupAnchor* m_anchor = nullptr;
+	bool m_grabFocus = false;
 	int m_implicitWidth = 300;
 	int m_implicitHeight = 200;
 	QList<QObject*> m_nonVisual;
@@ -582,6 +590,7 @@ class QsProcess : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(QStringList command READ command WRITE setCommand NOTIFY commandChanged)
 	Q_PROPERTY(bool running READ running WRITE setRunning NOTIFY runningChanged)
+	Q_PROPERTY(bool stdinEnabled READ stdinEnabled WRITE setStdinEnabled NOTIFY stdinEnabledChanged)
 	Q_PROPERTY(QObject* stdout READ stdoutObj WRITE setStdoutObj NOTIFY stdoutChanged)
 	Q_PROPERTY(QObject* stderr READ stderrObj WRITE setStderrObj NOTIFY stderrChanged)
 public:
@@ -591,22 +600,28 @@ public:
 	void setCommand(const QStringList& c) { m_command = c; emit commandChanged(); }
 	bool running() const { return m_running; }
 	void setRunning(bool r);
+	bool stdinEnabled() const { return m_stdinEnabled; }
+	void setStdinEnabled(bool v) { if (m_stdinEnabled != v) { m_stdinEnabled = v; emit stdinEnabledChanged(); } }
 	QObject* stdoutObj() const { return m_stdout; }
 	void setStdoutObj(QObject* o) { m_stdout = o; emit stdoutChanged(); }
 	QObject* stderrObj() const { return m_stderr; }
 	void setStderrObj(QObject* o) { m_stderr = o; emit stderrChanged(); }
 	Q_INVOKABLE void startDetached();
+	Q_INVOKABLE void write(const QString& data);
 signals:
 	void commandChanged();
 	void runningChanged();
+	void stdinEnabledChanged();
 	void stdoutChanged();
 	void stderrChanged();
+	void started();
 	void exited(int exitCode, int exitStatus);
 private:
 	void startProc();
 	void stopProc();
 	QStringList m_command;
 	bool m_running = false;
+	bool m_stdinEnabled = false;
 	QObject* m_stdout = nullptr;
 	QObject* m_stderr = nullptr;
 	QProcess* m_proc = nullptr;

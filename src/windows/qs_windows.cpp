@@ -513,6 +513,12 @@ void QsProcess::startDetached() {
 	QProcess::startDetached(prog, args);
 }
 
+void QsProcess::write(const QString& data) {
+	if (m_proc && m_proc->state() == QProcess::Running) {
+		m_proc->write(data.toUtf8());
+	}
+}
+
 void QsProcess::startProc() {
 	stopProc();
 	if (m_command.isEmpty()) {
@@ -526,6 +532,7 @@ void QsProcess::startProc() {
 	if (auto* sc = qobject_cast<StdioCollector*>(m_stderr)) sc->reset();
 	if (auto* sp = qobject_cast<SplitParser*>(m_stderr)) sp->reset();
 
+	connect(m_proc, &QProcess::started, this, &QsProcess::started);
 	connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
 		if (!m_proc) return;
 		QByteArray d = m_proc->readAllStandardOutput();
