@@ -802,7 +802,7 @@ QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
 }
 
 void HyprlandSingleton::pollWm() {
-	QJsonObject resp = sendPipeJson(R"({"cmd":"GetState"})");
+	QJsonObject resp = sendPipeJson(R"({"cmd":"get_state"})");
 	QJsonObject st = resp.value(QStringLiteral("state")).toObject();
 	if (st.isEmpty()) return;
 
@@ -848,17 +848,11 @@ void HyprlandSingleton::dispatch(const QString& request) {
 	if (r.startsWith(QStringLiteral("workspace "))) {
 		int ws = r.mid(10).trimmed().toInt();
 		if (ws >= 1 && ws <= 9) {
-			sendPipeJson(QStringLiteral(R"({"cmd":"FocusWorkspace","workspace":%1})").arg(ws).toUtf8());
-			pollWm();
-		}
-	} else if (r.startsWith(QStringLiteral("movetoworkspace "))) {
-		int ws = r.mid(16).trimmed().toInt();
-		if (ws >= 1 && ws <= 9) {
-			sendPipeJson(QStringLiteral(R"({"cmd":"MoveFocusedToWorkspace","workspace":%1})").arg(ws).toUtf8());
+			sendPipeJson(QStringLiteral(R"({"cmd":"focus_workspace","workspace":%1})").arg(ws).toUtf8());
 			pollWm();
 		}
 	} else if (r == QStringLiteral("togglefloating")) {
-		sendPipeJson(R"({"cmd":"ToggleFloat"})");
+		sendPipeJson(R"({"cmd":"cycle_layout"})");
 		pollWm();
 	} else if (r == QStringLiteral("killactive")) {
 		if (m_activeTop) m_activeTop->close();

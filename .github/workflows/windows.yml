@@ -42,7 +42,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
           Copy-Item build\src\windows\quickshell.exe dist\windows\ -Force
           Copy-Item build\src\windows\qs.exe dist\windows\ -Force
-          windeployqt --release --no-translations --no-opengl-sw --qmldir "$env:Qt6_DIR\qml" dist\windows\quickshell.exe
+          git clone --depth 1 https://github.com/obuntu-os/obuntu.git obuntu-qml-src
+          $qsDir = "obuntu-qml-src\overlay\usr\share\obuntu\quickshell"
+          windeployqt --release --no-translations --no-opengl-sw --qmldir $qsDir dist\windows\quickshell.exe
 
       - name: Verify quickshell.exe against real Obuntu QML files (security-center.qml, shell.qml, TopBar.qml, Dock.qml)
         shell: pwsh
@@ -51,7 +53,6 @@ jobs:
           $env:QT_QPA_PLATFORM = "offscreen"
           .\dist\windows\quickshell.exe --version
           .\dist\windows\qs.exe --version
-          git clone --depth 1 https://github.com/obuntu-os/obuntu.git obuntu-qml-src
           $qsDir = "obuntu-qml-src\overlay\usr\share\obuntu\quickshell"
           foreach ($f in @("security-center.qml", "shell.qml")) {
             Write-Host "Checking real Obuntu QML: $f"
