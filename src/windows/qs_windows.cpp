@@ -1567,7 +1567,13 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 14. MenuOverlay `checkConditions` / `checkStates` (`timeout 2 sh -c`) — never spawn WSL sh
+	// 14. MenuOverlay `checkConditions` / `checkStates` (`timeout 2 sh -c`) & PolkitPrompt pid/service checks — never spawn WSL sh
+	if (joined.contains(QStringLiteral("polkit-shell.pid"))
+	    || joined.contains(QStringLiteral("polkit-desk-off"))
+	    || joined.contains(QStringLiteral("hyprpolkitagent"))) {
+		finishBuiltinImmediate(QByteArray(), joined.contains(QStringLiteral("polkit-desk-off")) ? 1 : 0);
+		return true;
+	}
 	if (first == QStringLiteral("sh") && m_command.size() >= 3 && m_command[1] == QStringLiteral("-c")
 	    && m_command[2].contains(QStringLiteral("timeout 2 sh -c"))) {
 		finishBuiltinImmediate(QByteArray());

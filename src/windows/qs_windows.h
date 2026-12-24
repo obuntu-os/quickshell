@@ -297,6 +297,7 @@ class ScreencopyView : public QQuickItem {
 	Q_PROPERTY(QVariant captureSource READ captureSource WRITE setCaptureSource NOTIFY changed)
 	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY changed)
 	Q_PROPERTY(bool paintCursor READ paintCursor WRITE setPaintCursor NOTIFY changed)
+	Q_PROPERTY(QSizeF constraintSize READ constraintSize WRITE setConstraintSize NOTIFY changed)
 	Q_PROPERTY(bool hasContent READ hasContent CONSTANT)
 	Q_PROPERTY(QSize sourceSize READ sourceSize CONSTANT)
 public:
@@ -307,12 +308,15 @@ public:
 	void setLive(bool v) { m_live = v; emit changed(); }
 	bool paintCursor() const { return m_cursor; }
 	void setPaintCursor(bool v) { m_cursor = v; emit changed(); }
+	QSizeF constraintSize() const { return m_constraintSize; }
+	void setConstraintSize(const QSizeF& sz) { if (m_constraintSize != sz) { m_constraintSize = sz; emit changed(); } }
 	bool hasContent() const { return false; }
 	QSize sourceSize() const { return QSize(0, 0); }
 signals:
 	void changed();
 private:
 	QVariant m_src;
+	QSizeF m_constraintSize;
 	bool m_live = false;
 	bool m_cursor = false;
 };
@@ -1110,9 +1114,16 @@ private:
 class PolkitAgent : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(bool active READ active CONSTANT)
+	Q_PROPERTY(bool isRegistered READ isRegistered NOTIFY isRegisteredChanged)
+	Q_PROPERTY(QVariant flow READ flow NOTIFY flowChanged)
 public:
 	explicit PolkitAgent(QObject* parent = nullptr) : QObject(parent) {}
 	bool active() const { return false; }
+	bool isRegistered() const { return true; }
+	QVariant flow() const { return QVariant(); }
+signals:
+	void isRegisteredChanged();
+	void flowChanged();
 };
 
 class QsIconImage : public QQuickPaintedItem {
