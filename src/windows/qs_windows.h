@@ -619,12 +619,20 @@ signals:
 private:
 	void startProc();
 	void stopProc();
+	void emitStdoutBytes(const QByteArray& bytes, bool finishStream);
+	void emitBarstatSample();
+	bool tryStartBuiltinWindowsProc();
 	QStringList m_command;
 	bool m_running = false;
 	bool m_stdinEnabled = false;
 	QObject* m_stdout = nullptr;
 	QObject* m_stderr = nullptr;
 	QProcess* m_proc = nullptr;
+	QTimer* m_builtinTimer = nullptr;
+	quint64 m_prevIdle = 0;
+	quint64 m_prevKernel = 0;
+	quint64 m_prevUser = 0;
+	bool m_hasCpuBaseline = false;
 };
 
 class FileView : public QObject, public QQmlParserStatus {

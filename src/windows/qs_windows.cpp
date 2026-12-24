@@ -17,9 +17,16 @@
 #include <QUrl>
 
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <wlanapi.h>
+#include <iphlpapi.h>
+#include <cmath>
 #endif
 
 namespace qswin {
@@ -67,29 +74,191 @@ void appendWindowChild(QQmlListProperty<QObject>* prop, QObject* obj) {
 }
 
 QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
+	QString effectiveCmd = cmd;
+	QStringList effectiveArgs = args;
+
+	// Never let Linux `bash -lc "..."` / `sh -c "..."` hit WSL C:\Windows\System32\bash.exe.
+	// Unwrap simple shell command lines directly to Obuntu's native binaries & shims.
+	if ((effectiveCmd == QStringLiteral("bash") || effectiveCmd == QStringLiteral("sh"))
+	    && effectiveArgs.size() >= 2
+	    && (effectiveArgs[0] == QStringLiteral("-c") || effectiveArgs[0] == QStringLiteral("-lc"))) {
+		const QString script = effectiveArgs[1].trimmed();
+		// If it's a single simple command (no pipes/semicolons/redirects/subshells), unwrap cleanly
+		if (!script.isEmpty()
+		    && !script.contains('|') && !script.contains(';')
+		    && !script.contains("&&") && !script.contains('>')
+		    && !script.contains('$') && !script.contains('\n')) {
+			const QStringList parts = QProcess::splitCommand(script);
+			if (!parts.isEmpty()) {
+				effectiveCmd = parts.first();
+				effectiveArgs = parts.mid(1);
+			}
+		}
+	}
+
 	const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
 	const QString obuntuBin = localAppData + QStringLiteral("\\Obuntu\\bin");
 	const QString linuxBin = localAppData + QStringLiteral("\\Obuntu\\linux-bin");
 
-	// Resolve `obuntu-*`, `flea`, `quickshell`, `qs` from Obuntu's native bin/shim dirs first
+	// Resolve `obuntu-*`, `flea`, `quickshell`, `qs`, `wpctl`, `nmcli`, etc. from Obuntu's native bin/shim dirs first
 	const QStringList candidates = {
-		obuntuBin + QStringLiteral("\\") + cmd + QStringLiteral(".exe"),
-		linuxBin + QStringLiteral("\\") + cmd + QStringLiteral(".cmd"),
-		linuxBin + QStringLiteral("\\") + cmd + QStringLiteral(".exe"),
+		obuntuBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
+		linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".cmd"),
+		linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
 	};
 	for (const auto& c : candidates) {
 		if (QFileInfo::exists(c)) {
 			if (c.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive)) {
 				QStringList wrapped = { QStringLiteral("/C"), c };
-				wrapped.append(args);
+				wrapped.append(effectiveArgs);
 				args = wrapped;
 				return QStringLiteral("cmd.exe");
 			}
+			args = effectiveArgs;
 			return c;
 		}
 	}
-	return cmd;
+	args = effectiveArgs;
+	return effectiveCmd;
 }
+
+void startDetachedNoWindow(const QString& prog, const QStringList& args) {
+	QProcess p;
+	p.setProgram(prog);
+	p.setArguments(args);
+#ifdef _WIN32
+	p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) {
+		ca->flags |= CREATE_NO_WINDOW;
+	});
+#endif
+	p.startDetached();
+}
+
+#ifdef _WIN32
+quint64 fileTimeToU64(const FILETIME& ft) {
+	return (static_cast<quint64>(ft.dwHighDateTime) << 32) | static_cast<quint64>(ft.dwLowDateTime);
+}
+
+QString queryWindowsVolumeText() {
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	QString out;
+	IMMDeviceEnumerator* pEnum = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+	                               __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) && pEnum) {
+		IMMDevice* pDev = nullptr;
+		if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &pDev)) && pDev) {
+			IAudioEndpointVolume* pVol = nullptr;
+			if (SUCCEEDED(pDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+			                             reinterpret_cast<void**>(&pVol))) && pVol) {
+				BOOL muted = FALSE;
+				float scalar = 0.0f;
+				pVol->GetMute(&muted);
+				pVol->GetMasterVolumeLevelScalar(&scalar);
+				if (muted) out = QStringLiteral("MUTE");
+				else out = QStringLiteral("%1%").arg(qBound(0, static_cast<int>(std::lround(scalar * 100.0)), 100));
+				pVol->Release();
+			}
+			pDev->Release();
+		}
+		pEnum->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return out;
+}
+
+void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp) {
+	netText.clear();
+	tsState.clear();
+	vpnUp = false;
+
+	// 1. Native Win32 Wi-Fi SSID via wlanapi.dll (<1 ms, zero subprocess)
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+				const auto& info = pIfList->InterfaceInfo[i];
+				if (info.isState != wlan_interface_state_connected) continue;
+				DWORD dataSize = 0;
+				PWLAN_CONNECTION_ATTRIBUTES pAttr = nullptr;
+				WLAN_OPCODE_VALUE_TYPE opType = wlan_opcode_value_type_invalid;
+				if (WlanQueryInterface(hClient, &info.InterfaceGuid, wlan_intf_opcode_current_connection,
+				                       nullptr, &dataSize, reinterpret_cast<PVOID*>(&pAttr), &opType) == ERROR_SUCCESS && pAttr) {
+					const auto& ssid = pAttr->wlanAssociationAttributes.dot11Ssid;
+					if (ssid.uSSIDLength > 0 && ssid.uSSIDLength <= DOT11_SSID_MAX_LENGTH) {
+						netText = QString::fromUtf8(reinterpret_cast<const char*>(ssid.ucSSID),
+						                            static_cast<int>(ssid.uSSIDLength)).trimmed();
+					}
+					WlanFreeMemory(pAttr);
+					if (!netText.isEmpty()) break;
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+
+	// 2. Active Ethernet / Tailscale / VPN detection via GetAdaptersAddresses (<1 ms)
+	ULONG bufLen = 16384;
+	QByteArray buf(static_cast<int>(bufLen), '\0');
+	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+	                         nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(static_cast<int>(bufLen));
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	}
+	if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+	                         nullptr, addrs, &bufLen) == NO_ERROR) {
+		for (auto* a = addrs; a != nullptr; a = a->Next) {
+			if (a->OperStatus != IfOperStatusUp) continue;
+			const QString friendly = a->FriendlyName ? QString::fromWCharArray(a->FriendlyName) : QString();
+			const QString desc = a->Description ? QString::fromWCharArray(a->Description) : QString();
+			const QString combined = (friendly + QLatin1Char(' ') + desc).toLower();
+
+			if (combined.contains(QStringLiteral("tailscale"))) {
+				tsState = QStringLiteral("Running");
+				continue;
+			}
+			if (combined.contains(QStringLiteral("wireguard"))
+			    || combined.contains(QStringLiteral("openvpn"))
+			    || combined.contains(QStringLiteral("wintun"))
+			    || combined.contains(QStringLiteral("vpn"))
+			    || a->IfType == IF_TYPE_PPP) {
+				vpnUp = true;
+				continue;
+			}
+			if (netText.isEmpty() && a->IfType == IF_TYPE_ETHERNET_CSMACD
+			    && !combined.contains(QStringLiteral("vethernet"))
+			    && !combined.contains(QStringLiteral("wsl"))
+			    && !combined.contains(QStringLiteral("virtual"))
+			    && !combined.contains(QStringLiteral("bluetooth"))
+			    && !combined.contains(QStringLiteral("hyper-v"))) {
+				if (a->FirstUnicastAddress != nullptr) {
+					netText = QStringLiteral("Wired");
+				}
+			}
+		}
+	}
+}
+
+void queryWindowsBattery(QString& batPct, QString& batStatus) {
+	batPct.clear();
+	batStatus.clear();
+	SYSTEM_POWER_STATUS sps{};
+	if (GetSystemPowerStatus(&sps)) {
+		if (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100) {
+			batPct = QString::number(sps.BatteryLifePercent);
+			if (sps.ACLineStatus == 1) {
+				batStatus = (sps.BatteryLifePercent >= 99) ? QStringLiteral("Full") : QStringLiteral("Charging");
+			} else {
+				batStatus = QStringLiteral("Discharging");
+			}
+		}
+	}
+}
+#endif
 
 } // namespace
 
@@ -510,13 +679,139 @@ void QsProcess::startDetached() {
 	if (m_command.isEmpty()) return;
 	QStringList args = m_command.mid(1);
 	QString prog = resolveWindowsCommand(m_command.first(), args);
-	QProcess::startDetached(prog, args);
+	startDetachedNoWindow(prog, args);
 }
 
 void QsProcess::write(const QString& data) {
 	if (m_proc && m_proc->state() == QProcess::Running) {
 		m_proc->write(data.toUtf8());
 	}
+}
+
+void QsProcess::emitStdoutBytes(const QByteArray& bytes, bool finishStream) {
+	if (auto* sc = qobject_cast<StdioCollector*>(m_stdout)) {
+		sc->append(bytes);
+		if (finishStream) sc->finish();
+	}
+	if (auto* sp = qobject_cast<SplitParser*>(m_stdout)) {
+		sp->feed(bytes);
+		if (finishStream) sp->flush();
+	}
+}
+
+void QsProcess::emitBarstatSample() {
+#ifdef _WIN32
+	int cpuPct = 0;
+	FILETIME ftIdle{}, ftKernel{}, ftUser{};
+	if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+		const quint64 idle = fileTimeToU64(ftIdle);
+		const quint64 kernel = fileTimeToU64(ftKernel);
+		const quint64 user = fileTimeToU64(ftUser);
+		if (m_hasCpuBaseline) {
+			const quint64 dIdle = idle - m_prevIdle;
+			const quint64 dTotal = (kernel - m_prevKernel) + (user - m_prevUser);
+			if (dTotal > 0 && dTotal >= dIdle) {
+				cpuPct = qBound(0, static_cast<int>(((dTotal - dIdle) * 100ULL) / dTotal), 100);
+			}
+		}
+		m_prevIdle = idle;
+		m_prevKernel = kernel;
+		m_prevUser = user;
+		m_hasCpuBaseline = true;
+	}
+	int memPct = 0;
+	MEMORYSTATUSEX ms{};
+	ms.dwLength = sizeof(ms);
+	if (GlobalMemoryStatusEx(&ms)) {
+		memPct = qBound(0, static_cast<int>(ms.dwMemoryLoad), 100);
+	}
+	const QByteArray line = QStringLiteral("{\"cpu\":%1,\"mem\":%2,\"gpus\":[]}\n")
+		.arg(cpuPct).arg(memPct).toUtf8();
+	emitStdoutBytes(line, false);
+#endif
+}
+
+bool QsProcess::tryStartBuiltinWindowsProc() {
+#ifdef _WIN32
+	if (m_command.isEmpty()) return false;
+	const QString joined = m_command.join(QLatin1Char(' '));
+
+	// 1. Native in-process TopBar live CPU/RAM streamer (replaces Linux /usr/local/lib/obuntu/system/barstat.py)
+	if (joined.contains(QStringLiteral("barstat.py"))) {
+		int sec = 3;
+		if (m_command.size() >= 3) {
+			bool ok = false;
+			int parsed = m_command.last().toInt(&ok);
+			if (ok && parsed >= 1 && parsed <= 60) sec = parsed;
+		}
+		m_hasCpuBaseline = false;
+		m_builtinTimer = new QTimer(this);
+		connect(m_builtinTimer, &QTimer::timeout, this, &QsProcess::emitBarstatSample);
+		m_builtinTimer->start(sec * 1000);
+		emit started();
+		// Prime CPU baseline immediately and emit first real differential sample 350 ms later
+		emitBarstatSample();
+		QTimer::singleShot(350, this, [this]() {
+			if (m_running && m_builtinTimer) emitBarstatSample();
+		});
+		return true;
+	}
+
+	// 2. Native in-process TopBar status poll (vol|net|bat|dic|ail|awk_lbl|ts|vpn|bat_st) & battery monitor
+	if ((m_command.first() == QStringLiteral("bash") || m_command.first() == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("/sys/class/power_supply/BAT"))) {
+		const bool fullStatus = joined.contains(QStringLiteral("wpctl get-volume"));
+		emit started();
+		QTimer::singleShot(0, this, [this, fullStatus]() {
+			if (!m_running) return;
+			QString bat, batSt;
+			queryWindowsBattery(bat, batSt);
+			QByteArray out;
+			if (fullStatus) {
+				const QString vol = queryWindowsVolumeText();
+				QString net, ts;
+				bool vpnUp = false;
+				queryWindowsNetwork(net, ts, vpnUp);
+				const QString aiActivePath = qEnvironmentVariable("LOCALAPPDATA")
+					+ QStringLiteral("\\Obuntu\\ai\\active.json");
+				const QString ail = QFileInfo::exists(aiActivePath) ? QStringLiteral("1") : QStringLiteral("0");
+				out = QStringLiteral("%1|%2|%3|0|%4||%5|%6|%7\n")
+					.arg(vol, net, bat, ail, ts, vpnUp ? QStringLiteral("1") : QStringLiteral("0"), batSt)
+					.toUtf8();
+			} else {
+				out = QStringLiteral("%1|%2\n").arg(bat, batSt).toUtf8();
+			}
+			emitStdoutBytes(out, true);
+			m_running = false;
+			emit runningChanged();
+			emit exited(0, 0);
+		});
+		return true;
+	}
+
+	// 3. Dock sysBrowserProc (`obuntu-default-apps sync; xdg-settings get default-web-browser`)
+	if (joined.contains(QStringLiteral("xdg-settings get default-web-browser"))) {
+		emit started();
+		QTimer::singleShot(0, this, [this]() {
+			if (!m_running) return;
+			const QString browserPath = qEnvironmentVariable("LOCALAPPDATA")
+				+ QStringLiteral("\\Obuntu\\current\\browser.json");
+			QString desktop = QStringLiteral("zen.desktop");
+			QFile f(browserPath);
+			if (f.open(QIODevice::ReadOnly)) {
+				const auto obj = QJsonDocument::fromJson(f.readAll()).object();
+				const QString id = obj.value(QStringLiteral("active_browser")).toString().trimmed();
+				if (!id.isEmpty()) desktop = id + QStringLiteral(".desktop");
+			}
+			emitStdoutBytes((desktop + QLatin1Char('\n')).toUtf8(), true);
+			m_running = false;
+			emit runningChanged();
+			emit exited(0, 0);
+		});
+		return true;
+	}
+#endif
+	return false;
 }
 
 void QsProcess::startProc() {
@@ -526,11 +821,21 @@ void QsProcess::startProc() {
 		emit runningChanged();
 		return;
 	}
-	m_proc = new QProcess(this);
 	if (auto* sc = qobject_cast<StdioCollector*>(m_stdout)) sc->reset();
 	if (auto* sp = qobject_cast<SplitParser*>(m_stdout)) sp->reset();
 	if (auto* sc = qobject_cast<StdioCollector*>(m_stderr)) sc->reset();
 	if (auto* sp = qobject_cast<SplitParser*>(m_stderr)) sp->reset();
+
+	if (tryStartBuiltinWindowsProc()) {
+		return;
+	}
+
+	m_proc = new QProcess(this);
+#ifdef _WIN32
+	m_proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) {
+		ca->flags |= CREATE_NO_WINDOW;
+	});
+#endif
 
 	connect(m_proc, &QProcess::started, this, &QsProcess::started);
 	connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
@@ -567,6 +872,11 @@ void QsProcess::startProc() {
 }
 
 void QsProcess::stopProc() {
+	if (m_builtinTimer) {
+		m_builtinTimer->stop();
+		m_builtinTimer->deleteLater();
+		m_builtinTimer = nullptr;
+	}
 	if (m_proc) {
 		m_proc->kill();
 		m_proc->deleteLater();
@@ -707,7 +1017,7 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 	if (list.isEmpty()) return;
 	QStringList args = list.mid(1);
 	QString prog = resolveWindowsCommand(list.first(), args);
-	QProcess::startDetached(prog, args);
+	startDetachedNoWindow(prog, args);
 }
 
 QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallback) const {
@@ -859,7 +1169,7 @@ void HyprlandSingleton::dispatch(const QString& request) {
 			pollWm();
 		}
 	} else if (r == QStringLiteral("togglefloating")) {
-		sendPipeJson(R"({"cmd":"cycle_layout"})");
+		sendPipeJson(R"({"cmd":"toggle_floating"})");
 		pollWm();
 	} else if (r == QStringLiteral("killactive")) {
 		if (m_activeTop) m_activeTop->close();
@@ -869,7 +1179,7 @@ void HyprlandSingleton::dispatch(const QString& request) {
 		if (!parts.isEmpty()) {
 			QStringList args = parts.mid(1);
 			QString prog = resolveWindowsCommand(parts.first(), args);
-			QProcess::startDetached(prog, args);
+			startDetachedNoWindow(prog, args);
 		}
 	}
 }
