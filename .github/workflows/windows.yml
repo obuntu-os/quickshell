@@ -2,7 +2,7 @@ name: Windows Native Layer (Qt6/QML quickshell.exe + qs.exe)
 
 on:
   push:
-    branches: [feat/windows-layer, master, main]
+    branches: [master]
     paths:
       - 'CMakeLists.txt'
       - 'src/windows/**'
