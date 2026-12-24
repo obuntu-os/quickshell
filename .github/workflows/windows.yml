@@ -54,7 +54,7 @@ jobs:
           .\dist\windows\quickshell.exe --version
           .\dist\windows\qs.exe --version
           $qsDir = "obuntu-qml-src\overlay\usr\share\obuntu\quickshell"
-          foreach ($f in @("security-center.qml", "shell.qml")) {
+          foreach ($f in @("security-center.qml", "shell.qml", "Late.qml", "center.qml", "setup-gui.qml")) {
             Write-Host "Checking real Obuntu QML: $f"
             .\dist\windows\quickshell.exe --check-qml (Join-Path $qsDir $f)
           }

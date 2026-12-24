@@ -252,6 +252,93 @@ public:
 	Q_ENUM(Value)
 };
 
+class PopupAdjustment : public QObject {
+	Q_OBJECT
+public:
+	enum Value {
+		None = 0, FlipX = 1, FlipY = 2, Flip = 3,
+		SlideX = 4, SlideY = 8, Slide = 12,
+		ResizeX = 16, ResizeY = 32, Resize = 48, All = 63
+	};
+	Q_ENUM(Value)
+};
+
+class HyprlandFocusGrab : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(QVariantList windows READ windows WRITE setWindows NOTIFY windowsChanged)
+	Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
+public:
+	explicit HyprlandFocusGrab(QObject* parent = nullptr) : QObject(parent) {}
+	QVariantList windows() const { return m_windows; }
+	void setWindows(const QVariantList& w) { m_windows = w; emit windowsChanged(); }
+	bool active() const { return m_active; }
+	void setActive(bool a) { if (m_active != a) { m_active = a; emit activeChanged(); } }
+signals:
+	void windowsChanged();
+	void activeChanged();
+	void cleared();
+private:
+	QVariantList m_windows;
+	bool m_active = false;
+};
+
+class ScreencopyView : public QQuickItem {
+	Q_OBJECT
+	Q_PROPERTY(QVariant captureSource READ captureSource WRITE setCaptureSource NOTIFY changed)
+	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY changed)
+	Q_PROPERTY(bool paintCursor READ paintCursor WRITE setPaintCursor NOTIFY changed)
+	Q_PROPERTY(bool hasContent READ hasContent CONSTANT)
+	Q_PROPERTY(QSize sourceSize READ sourceSize CONSTANT)
+public:
+	explicit ScreencopyView(QQuickItem* parent = nullptr) : QQuickItem(parent) {}
+	QVariant captureSource() const { return m_src; }
+	void setCaptureSource(const QVariant& s) { m_src = s; emit changed(); }
+	bool live() const { return m_live; }
+	void setLive(bool v) { m_live = v; emit changed(); }
+	bool paintCursor() const { return m_cursor; }
+	void setPaintCursor(bool v) { m_cursor = v; emit changed(); }
+	bool hasContent() const { return false; }
+	QSize sourceSize() const { return QSize(0, 0); }
+signals:
+	void changed();
+private:
+	QVariant m_src;
+	bool m_live = false;
+	bool m_cursor = false;
+};
+
+class UPowerDeviceState : public QObject {
+	Q_OBJECT
+public:
+	enum Value {
+		Unknown = 0, Charging = 1, Discharging = 2, Empty = 3,
+		FullyCharged = 4, PendingCharge = 5, PendingDischarge = 6
+	};
+	Q_ENUM(Value)
+};
+
+class PowerProfile : public QObject {
+	Q_OBJECT
+public:
+	enum Value { PowerSaver = 0, Balanced = 1, Performance = 2 };
+	Q_ENUM(Value)
+};
+
+class PowerProfilesSingleton : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(int profile READ profile WRITE setProfile NOTIFY profileChanged)
+	Q_PROPERTY(bool hasPerformanceProfile READ hasPerformanceProfile CONSTANT)
+public:
+	explicit PowerProfilesSingleton(QObject* parent = nullptr) : QObject(parent) {}
+	int profile() const { return m_profile; }
+	void setProfile(int p) { if (m_profile != p) { m_profile = p; emit profileChanged(); } }
+	bool hasPerformanceProfile() const { return true; }
+signals:
+	void profileChanged();
+private:
+	int m_profile = PowerProfile::Balanced;
+};
+
 class WlrLayershellAttached : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(int layer READ layer WRITE setLayer NOTIFY changed)

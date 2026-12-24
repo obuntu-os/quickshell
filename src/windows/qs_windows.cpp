@@ -933,6 +933,7 @@ void registerQmlModules(QQmlEngine& engine) {
 	auto* tops = new ToplevelManagerSingleton(hypr, &engine);
 	auto* desk = new DesktopEntriesSingleton(&engine);
 	auto* upower = new UPowerSingleton(&engine);
+	auto* powerProfiles = new PowerProfilesSingleton(&engine);
 	auto* pw = new PipewireSingleton(&engine);
 	auto* bt = new BluetoothSingleton(&engine);
 
@@ -949,6 +950,7 @@ void registerQmlModules(QQmlEngine& engine) {
 	qmlRegisterType<FloatingWindow>("Quickshell", 1, 0, "FloatingWindow");
 	qmlRegisterType<PopupWindow>("Quickshell", 1, 0, "PopupWindow");
 	qmlRegisterUncreatableType<ExclusionMode>("Quickshell", 1, 0, "ExclusionMode", "Enum");
+	qmlRegisterUncreatableType<PopupAdjustment>("Quickshell", 1, 0, "PopupAdjustment", "Enum");
 
 	// Quickshell.Io
 	qmlRegisterType<QsProcess>("Quickshell.Io", 1, 0, "Process");
@@ -959,12 +961,14 @@ void registerQmlModules(QQmlEngine& engine) {
 
 	// Quickshell.Hyprland
 	qmlRegisterSingletonInstance("Quickshell.Hyprland", 1, 0, "Hyprland", hypr);
+	qmlRegisterType<HyprlandFocusGrab>("Quickshell.Hyprland", 1, 0, "HyprlandFocusGrab");
 
 	// Quickshell.Wayland
 	qmlRegisterUncreatableType<WlrLayershell>("Quickshell.Wayland", 1, 0, "WlrLayershell", "Attached");
 	qmlRegisterUncreatableType<WlrLayer>("Quickshell.Wayland", 1, 0, "WlrLayer", "Enum");
 	qmlRegisterUncreatableType<WlrKeyboardFocus>("Quickshell.Wayland", 1, 0, "WlrKeyboardFocus", "Enum");
 	qmlRegisterSingletonInstance("Quickshell.Wayland", 1, 0, "ToplevelManager", tops);
+	qmlRegisterType<ScreencopyView>("Quickshell.Wayland", 1, 0, "ScreencopyView");
 
 	// Quickshell.Widgets (compatible items)
 	qmlRegisterType<QsClippingRectangle>("Quickshell.Widgets", 1, 0, "ClippingRectangle");
@@ -974,6 +978,9 @@ void registerQmlModules(QQmlEngine& engine) {
 
 	// Quickshell.Services.* & Quickshell.Bluetooth
 	qmlRegisterSingletonInstance("Quickshell.Services.UPower", 1, 0, "UPower", upower);
+	qmlRegisterUncreatableType<UPowerDeviceState>("Quickshell.Services.UPower", 1, 0, "UPowerDeviceState", "Enum");
+	qmlRegisterUncreatableType<PowerProfile>("Quickshell.Services.UPower", 1, 0, "PowerProfile", "Enum");
+	qmlRegisterSingletonInstance("Quickshell.Services.UPower", 1, 0, "PowerProfiles", powerProfiles);
 	qmlRegisterSingletonInstance("Quickshell.Services.Pipewire", 1, 0, "Pipewire", pw);
 	qmlRegisterType<PwObjectTracker>("Quickshell.Services.Pipewire", 1, 0, "PwObjectTracker");
 	qmlRegisterType<PolkitAgent>("Quickshell.Services.Polkit", 1, 0, "PolkitAgent");
