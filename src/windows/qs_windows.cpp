@@ -1513,7 +1513,7 @@ using FnBthEnableIncoming = BOOL(WINAPI*)(HANDLE, BOOL);
 using FnBthEnableDiscovery = BOOL(WINAPI*)(HANDLE, BOOL);
 using FnBthAuthenticateDeviceEx = DWORD(WINAPI*)(HWND, HANDLE, WinBthDeviceInfo*, void*, DWORD);
 using FnBthSetServiceState = DWORD(WINAPI*)(HANDLE, const WinBthDeviceInfo*, const GUID*, DWORD);
-using FnBthRemoveDevice = DWORD(WINAPI*)(const WinBthAddress*);
+using FnBthRemoveDevice = DWORD(WINAPI*)(const WinBthAddr*);
 
 // Standard Bluetooth Service Class GUIDs (A2DP AudioSink, Handsfree, HID)
 static const GUID kBthAudioSinkUuid = { 0x0000110B, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
@@ -5567,7 +5567,7 @@ void BluetoothDevice::forget() {
 		if (mod) {
 			auto fnRem = reinterpret_cast<FnBthRemoveDevice>(GetProcAddress(mod, "BluetoothRemoveDevice"));
 			if (fnRem) {
-				WinBthAddress ba{};
+				WinBthAddr ba{};
 				ba.ullLong = addr;
 				removedOk = (fnRem(&ba) == ERROR_SUCCESS);
 			}
