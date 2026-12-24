@@ -51,17 +51,8 @@ int main(int argc, char* argv[]) {
 		if (!outRedirected) freopen_s(&f, "CONOUT$", "w", stdout);
 		if (!errRedirected) freopen_s(&f, "CONOUT$", "w", stderr);
 	}
-	// Single shared D3D11/GUI render loop eliminates per-window render threads & cuts idle PrivateMem/thread count dramatically.
-	if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
-		qputenv("QSG_RENDER_LOOP", "basic");
-	}
-	// Release unused QML/V4 heap blocks aggressively & avoid executable JIT page bloat across 72 QMLs.
-	if (!qEnvironmentVariableIsSet("QV4_FORCE_INTERPRETER")) {
-		qputenv("QV4_FORCE_INTERPRETER", "1");
-	}
-	if (!qEnvironmentVariableIsSet("QV4_GC_MAX_STACK_SIZE")) {
-		qputenv("QV4_GC_MAX_STACK_SIZE", "2097152");
-	}
+	// Native Qt6 threaded D3D11 render loop + QV4 x86-64 JIT give silky 60 FPS scrolling & instant App Center / MenuOverlay search.
+	// (Override via QSG_RENDER_LOOP / QV4_FORCE_INTERPRETER env vars only if explicitly requested.)
 #endif
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));

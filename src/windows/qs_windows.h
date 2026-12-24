@@ -35,7 +35,8 @@ QString lookupRunningProcessExe(const QString& appId);
 
 class WinIconImageProvider : public QQuickImageProvider {
 public:
-	WinIconImageProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
+	WinIconImageProvider()
+		: QQuickImageProvider(QQuickImageProvider::Image, QQmlImageProviderBase::ForceAsynchronousImageLoading) {}
 	QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override;
 };
 

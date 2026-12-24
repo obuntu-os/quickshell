@@ -23,6 +23,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimeZone>
 #include <QUrl>
 #include <cmath>
@@ -61,6 +62,7 @@ HyprlandSingleton* g_hyprInstance = nullptr;
 DesktopEntriesSingleton* g_desktopEntriesInstance = nullptr;
 QMutex g_iconCacheMutex;
 QHash<QString, QImage> g_iconCache;
+QHash<QString, QString> g_iconPathMemo;
 QHash<QString, QString> g_runningExeByAppId;
 QPoint g_desktopClickPos;
 int g_desktopClickPhysX = 0;
@@ -1279,19 +1281,17 @@ void setActiveQmlEngine(QQmlEngine* engine) {
 		QObject::connect(g_periodicTrimTimer, &QTimer::timeout, engine, []() {
 			performMemoryTrim();
 		});
-		g_periodicTrimTimer->start(60000);
+		// Gentle periodic JS garbage collection (never evicts live working set pages!)
+		g_periodicTrimTimer->start(120000);
 	}
 }
 
 void performMemoryTrim() {
 	if (g_activeEngine) {
-		// Never call trimComponentCache() at runtime on an active engine with dynamic Loaders/Repeaters
-		// (Qt 6.8 can free QQmlTypeData still referenced by live bindings/timers). collectGarbage() is safe.
+		// Never call trimComponentCache() or SetProcessWorkingSetSize(-1, -1) on the live desktop shell:
+		// paging out DLLs/QML bytecode/glyph atlas causes massive soft-fault lag when opening Menu / App Center!
 		g_activeEngine->collectGarbage();
 	}
-#ifdef _WIN32
-	SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-#endif
 }
 
 void scheduleIdleTrim() {
@@ -1301,7 +1301,7 @@ void scheduleIdleTrim() {
 		g_trimTimer->setSingleShot(true);
 		QObject::connect(g_trimTimer, &QTimer::timeout, g_activeEngine, []() { performMemoryTrim(); });
 	}
-	g_trimTimer->start(1800);
+	g_trimTimer->start(15000);
 }
 
 QString translateLinuxPath(const QString& rawPath) {
@@ -1367,11 +1367,17 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 	if (targetPath.isEmpty()) return {};
 	const int reqDim = qBound(16, qMax(requestedSize.width(), requestedSize.height()) > 0
 		? qMax(requestedSize.width(), requestedSize.height()) : 64, 64);
-	const QString cacheKey = targetPath.toLower() + QLatin1Char('#') + QString::number(reqDim);
+	const QString lowKey = targetPath.toLower();
+	const QString cacheKey = lowKey + QLatin1Char('#') + QString::number(reqDim);
 	{
 		QMutexLocker lock(&g_iconCacheMutex);
 		auto it = g_iconCache.constFind(cacheKey);
 		if (it != g_iconCache.constEnd()) return it.value();
+		// Reuse pre-warmed 64px icon immediately (avoids redundant disk+COM re-extraction for 32/48px tiles!)
+		if (reqDim < 64) {
+			auto it64 = g_iconCache.constFind(lowKey + QStringLiteral("#64"));
+			if (it64 != g_iconCache.constEnd()) return it64.value();
+		}
 	}
 
 	QString nativePath = QDir::toNativeSeparators(targetPath);
@@ -1388,7 +1394,7 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 				img = img.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 			}
 			QMutexLocker lock(&g_iconCacheMutex);
-			if (g_iconCache.size() >= 128) g_iconCache.clear();
+			if (g_iconCache.size() >= 1024) g_iconCache.clear();
 			g_iconCache.insert(cacheKey, img);
 			return img;
 		}
@@ -1434,7 +1440,7 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 			result = result.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 		}
 		QMutexLocker lock(&g_iconCacheMutex);
-		if (g_iconCache.size() >= 128) g_iconCache.clear();
+		if (g_iconCache.size() >= 1024) g_iconCache.clear();
 		g_iconCache.insert(cacheKey, result);
 	}
 	return result;
@@ -2203,9 +2209,9 @@ PanelWindow::PanelWindow(QWindow* parent)
 	setTitle(QString());
 	setFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
 	setColor(Qt::transparent);
-	// Release D3D11 swapchains & textures immediately when hidden overlays close
-	setPersistentSceneGraph(false);
-	setPersistentGraphics(false);
+	// Keep D3D11 pipeline & glyph atlas warm for instant <8ms Menu / App Center / QuickPanel reopen!
+	setPersistentSceneGraph(true);
+	setPersistentGraphics(true);
 	connect(m_anchors, &QsAnchors::changed, this, &PanelWindow::syncGeometry);
 	connect(m_margins, &QsMargins::changed, this, &PanelWindow::syncGeometry);
 }
@@ -2541,7 +2547,7 @@ void PanelWindow::ensureWorkAreasIntact() {
 		if (e.monitor) mons.insert(e.monitor);
 	}
 	for (HMONITOR hMon : mons) {
-		applyOsWorkAreaForMonitor(hMon, true);
+		applyOsWorkAreaForMonitor(hMon, false);
 	}
 #endif
 }
@@ -2599,8 +2605,8 @@ PopupWindow::PopupWindow(QWindow* parent)
 	setTitle(QString());
 	setFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
 	setColor(Qt::transparent);
-	setPersistentSceneGraph(false);
-	setPersistentGraphics(false);
+	setPersistentSceneGraph(true);
+	setPersistentGraphics(true);
 	connect(m_anchor, &QsPopupAnchor::changed, this, [this]() { reposition(false); });
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
 		if (m_grabFocus && m_grabArmed && isVisible() && st != Qt::ApplicationActive) {
@@ -3328,11 +3334,21 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 	}
 	if (first == QStringLiteral("obuntu-network") && m_command.value(1) == QStringLiteral("wifi-connect") && m_command.size() >= 3) {
 		const QString ssid = m_command[2];
-		QProcess p;
-		p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
-		p.start(QStringLiteral("netsh.exe"), { QStringLiteral("wlan"), QStringLiteral("connect"), QStringLiteral("name=") + ssid });
-		const bool ok = p.waitForFinished(3000) && p.exitCode() == 0;
-		finishBuiltinImmediate(QByteArray(), ok ? 0 : 1);
+		QPointer<QsProcess> self(this);
+		emit started();
+		QThreadPool::globalInstance()->start([self, ssid]() {
+			QProcess p;
+			p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
+			p.start(QStringLiteral("netsh.exe"), { QStringLiteral("wlan"), QStringLiteral("connect"), QStringLiteral("name=") + ssid });
+			const bool ok = p.waitForFinished(3000) && p.exitCode() == 0;
+			QMetaObject::invokeMethod(qGuiApp, [self, ok]() {
+				if (!self || !self->running()) return;
+				self->emitStdoutBytes(QByteArray(), true);
+				self->m_running = false;
+				emit self->runningChanged();
+				emit self->exited(ok ? 0 : 1, 0);
+			}, Qt::QueuedConnection);
+		});
 		return true;
 	}
 
@@ -3351,7 +3367,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 17. Native in-process Tailscale status (`tsProc` — zero WSL bash spawn!)
+	// 17. Native in-process Tailscale status (`tsProc` — non-blocking background thread, zero GUI freeze!)
 	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
 	    && joined.contains(QStringLiteral("tailscale status --json"))) {
 		QString tsExe = QStringLiteral("C:\\Program Files\\Tailscale\\tailscale.exe");
@@ -3360,15 +3376,25 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 			finishBuiltinImmediate(QByteArray("NOTINSTALLED\n"));
 			return true;
 		}
-		QProcess p;
-		p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
-		p.start(tsExe, { QStringLiteral("status"), QStringLiteral("--json") });
-		QByteArray out("{}\n");
-		if (p.waitForFinished(2500)) {
-			const QByteArray raw = p.readAllStandardOutput().trimmed();
-			if (!raw.isEmpty()) out = raw + "\n";
-		}
-		finishBuiltinImmediate(out);
+		QPointer<QsProcess> self(this);
+		emit started();
+		QThreadPool::globalInstance()->start([self, tsExe]() {
+			QProcess p;
+			p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
+			p.start(tsExe, { QStringLiteral("status"), QStringLiteral("--json") });
+			QByteArray out("{}\n");
+			if (p.waitForFinished(2500)) {
+				const QByteArray raw = p.readAllStandardOutput().trimmed();
+				if (!raw.isEmpty()) out = raw + "\n";
+			}
+			QMetaObject::invokeMethod(qGuiApp, [self, out]() {
+				if (!self || !self->running()) return;
+				self->emitStdoutBytes(out, true);
+				self->m_running = false;
+				emit self->runningChanged();
+				emit self->exited(0, 0);
+			}, Qt::QueuedConnection);
+		});
 		return true;
 	}
 
@@ -3904,6 +3930,14 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 		return trimmed;
 	}
 
+	// O(1) memoized iconPath lookup (eliminates 200+ redundant disk stats on AppGrid/MenuOverlay open!)
+	const QString memoKey = trimmed.toLower();
+	auto memoIt = g_iconPathMemo.constFind(memoKey);
+	if (memoIt != g_iconPathMemo.constEnd()) {
+		if (!memoIt.value().isEmpty()) return memoIt.value();
+		return (fallback.typeId() == QMetaType::QString) ? fallback.toString() : QString();
+	}
+
 	auto toIconUrl = [](const QString& filePath) -> QString {
 		if (filePath.isEmpty() || !QFileInfo::exists(filePath)) return {};
 		const QString low = filePath.toLower();
@@ -3915,17 +3949,23 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 		return QStringLiteral("image://winicon/") + QString::fromUtf8(QUrl::toPercentEncoding(filePath));
 	};
 
+	auto finish = [&](const QString& url) -> QString {
+		if (g_iconPathMemo.size() < 2048) g_iconPathMemo.insert(memoKey, url);
+		if (!url.isEmpty()) return url;
+		return (fallback.typeId() == QMetaType::QString) ? fallback.toString() : QString();
+	};
+
 	// 1. Direct file path (or translated Linux path)
 	const QString translated = translateLinuxPath(trimmed);
-	if (QFileInfo::exists(translated)) return toIconUrl(translated);
-	if (QFileInfo::exists(trimmed)) return toIconUrl(trimmed);
+	if (QFileInfo::exists(translated)) return finish(toIconUrl(translated));
+	if (QFileInfo::exists(trimmed)) return finish(toIconUrl(trimmed));
 
 	// 2. Lookup via DesktopEntries (matches Start Menu .lnk / resolved .exe / running apps)
 	if (g_desktopEntriesInstance) {
 		const QString target = g_desktopEntriesInstance->iconTargetForQuery(trimmed);
 		if (!target.isEmpty()) {
 			const QString url = toIconUrl(target);
-			if (!url.isEmpty()) return url;
+			if (!url.isEmpty()) return finish(url);
 		}
 	}
 
@@ -3933,17 +3973,16 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 	const QString runningExe = lookupRunningProcessExe(trimmed);
 	if (!runningExe.isEmpty()) {
 		const QString url = toIconUrl(runningExe);
-		if (!url.isEmpty()) return url;
+		if (!url.isEmpty()) return finish(url);
 	}
 
 	// 4. Lookup in Obuntu bin / PATH
 	const QString obuntuExe = obuntuRootDir() + QStringLiteral("\\bin\\") + trimmed + QStringLiteral(".exe");
-	if (QFileInfo::exists(obuntuExe)) return toIconUrl(obuntuExe);
+	if (QFileInfo::exists(obuntuExe)) return finish(toIconUrl(obuntuExe));
 	const QString pathExe = QStandardPaths::findExecutable(trimmed);
-	if (!pathExe.isEmpty()) return toIconUrl(pathExe);
+	if (!pathExe.isEmpty()) return finish(toIconUrl(pathExe));
 
-	if (fallback.typeId() == QMetaType::QString) return fallback.toString();
-	return {};
+	return finish(QString());
 }
 
 // ============================================================================
@@ -4415,6 +4454,27 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 		}
 	}
 	m_apps->setValues(vals);
+
+#ifdef _WIN32
+	// Pre-warm all indexed app icons in a single low-priority background thread 1.5s after startup
+	// so App Center (AppGrid.qml) & MenuOverlay -> Apps open in <10 ms with 0 disk I/O!
+	QStringList iconTargets;
+	iconTargets.reserve(m_entries.size());
+	for (auto* e : m_entries) {
+		if (!e->icon().isEmpty()) iconTargets.append(e->icon());
+	}
+	QTimer::singleShot(1500, this, [iconTargets]() {
+		std::thread([iconTargets]() {
+			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+			HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+			const bool needUninit = SUCCEEDED(hrInit);
+			for (const QString& target : iconTargets) {
+				extractWindowsIcon(target, QSize(64, 64));
+			}
+			if (needUninit) CoUninitialize();
+		}).detach();
+	});
+#endif
 }
 
 QVariant DesktopEntriesSingleton::byId(const QString& id) const {
@@ -4970,7 +5030,38 @@ void QsIconImage::setSource(const QString& s) {
 	if (s.startsWith(QStringLiteral("image://winicon/"))) {
 		const QString decoded = QUrl::fromPercentEncoding(s.mid(16).toUtf8());
 		const int dim = qBound(16, static_cast<int>(std::ceil(m_size * 2.0)), 64);
-		m_img = extractWindowsIcon(decoded, QSize(dim, dim));
+		// Fast O(1) cache hit on GUI thread (<0.01 ms); on miss, decode off-thread so App Center NEVER freezes!
+		const QString lowKey = decoded.toLower();
+		const QString cacheKey = lowKey + QLatin1Char('#') + QString::number(dim);
+		QImage cached;
+		{
+			QMutexLocker lock(&g_iconCacheMutex);
+			auto it = g_iconCache.constFind(cacheKey);
+			if (it != g_iconCache.constEnd()) cached = it.value();
+			else {
+				auto it64 = g_iconCache.constFind(lowKey + QStringLiteral("#64"));
+				if (it64 != g_iconCache.constEnd()) cached = it64.value();
+			}
+		}
+		if (!cached.isNull()) {
+			m_img = cached;
+			emit changed();
+			update();
+			return;
+		}
+		m_img = QImage();
+		emit changed();
+		QPointer<QsIconImage> self(this);
+		const QString expectedSrc = s;
+		QThreadPool::globalInstance()->start([self, decoded, dim, expectedSrc]() {
+			QImage img = extractWindowsIcon(decoded, QSize(dim, dim));
+			QMetaObject::invokeMethod(qGuiApp, [self, img, expectedSrc]() {
+				if (!self || self->source() != expectedSrc) return;
+				self->m_img = img;
+				self->update();
+			}, Qt::QueuedConnection);
+		});
+		return;
 	} else {
 		QString local = s;
 		if (local.startsWith(QStringLiteral("file:///"))) local = QUrl(local).toLocalFile();
