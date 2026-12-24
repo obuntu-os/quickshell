@@ -13,6 +13,11 @@
 #include <QTimer>
 #include <QUrl>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <cstdio>
+#endif
+
 static int runIpcClient(const QString& target, const QString& fn, const QStringList& args) {
 	QLocalSocket sock;
 	sock.connectToServer(QStringLiteral("obuntu-qs-ipc"));
@@ -35,6 +40,17 @@ static int runIpcClient(const QString& target, const QString& fn, const QStringL
 }
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+	// Attach to parent console when invoked from CLI (--version / --check-qml / ipc) without EVER spawning a console window in GUI mode.
+	// Preserve redirected stdout/stderr pipes or files (e.g. PowerShell capture or CI logs).
+	const bool outRedirected = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_UNKNOWN;
+	const bool errRedirected = GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_UNKNOWN;
+	if ((!outRedirected || !errRedirected) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+		FILE* f = nullptr;
+		if (!outRedirected) freopen_s(&f, "CONOUT$", "w", stdout);
+		if (!errRedirected) freopen_s(&f, "CONOUT$", "w", stderr);
+	}
+#endif
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
 	app.setApplicationVersion(QStringLiteral(QUICKSHELL_WIN_VERSION));

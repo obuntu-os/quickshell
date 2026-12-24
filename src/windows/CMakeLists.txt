@@ -3,7 +3,7 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickLayo
 set(CMAKE_AUTOMOC ON)
 qt_standard_project_setup(REQUIRES 6.6)
 
-qt_add_executable(quickshell
+qt_add_executable(quickshell WIN32
 	main_win.cpp
 	qs_windows.h
 	qs_windows.cpp
