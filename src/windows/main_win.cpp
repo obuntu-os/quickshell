@@ -55,7 +55,10 @@ int main(int argc, char* argv[]) {
 	if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
 		qputenv("QSG_RENDER_LOOP", "basic");
 	}
-	// Release unused QML/V4 heap blocks aggressively when idle.
+	// Release unused QML/V4 heap blocks aggressively & avoid executable JIT page bloat across 72 QMLs.
+	if (!qEnvironmentVariableIsSet("QV4_FORCE_INTERPRETER")) {
+		qputenv("QV4_FORCE_INTERPRETER", "1");
+	}
 	if (!qEnvironmentVariableIsSet("QV4_GC_MAX_STACK_SIZE")) {
 		qputenv("QV4_GC_MAX_STACK_SIZE", "2097152");
 	}
@@ -148,12 +151,13 @@ int main(int argc, char* argv[]) {
 		return 1;
 	}
 
-	// Post-startup + periodic idle memory trim (zero visual impact, drops WorkingSet & V4 heap sharply)
+	// Post-startup + post-Late.qml + periodic idle memory trim (zero visual impact, drops Private/WS sharply)
 	qswin::setActiveQmlEngine(&engine);
-	QTimer::singleShot(3500, &engine, []() { qswin::performMemoryTrim(); });
+	QTimer::singleShot(2500, &engine, []() { qswin::performMemoryTrim(); });
+	QTimer::singleShot(7000, &engine, []() { qswin::performMemoryTrim(); });
 	auto* idleGc = new QTimer(&engine);
 	QObject::connect(idleGc, &QTimer::timeout, &engine, []() { qswin::performMemoryTrim(); });
-	idleGc->start(180000);
+	idleGc->start(120000);
 
 	return app.exec();
 }

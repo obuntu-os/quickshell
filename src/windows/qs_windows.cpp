@@ -1,5 +1,6 @@
 #include "qs_windows.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -118,6 +119,9 @@ bool tryHandleInProcessIpcCommand(const QString& cmd, const QStringList& args) {
 	return false;
 }
 
+QString resolveWindowsCommand(const QString& cmd, QStringList& args);
+void startDetachedNoWindow(const QString& prog, const QStringList& args);
+
 bool tryHandleDirectShellSnippet(const QString& script) {
 	const QString s = script.trimmed();
 	if (s.isEmpty()) return true;
@@ -151,7 +155,10 @@ bool tryHandleDirectShellSnippet(const QString& script) {
 		});
 		return true;
 	}
-	if (s.contains(QStringLiteral("obuntu-dictate"))) {
+	if (s.contains(QStringLiteral("obuntu-computer pilot handback"))) {
+		QStringList args = { QStringLiteral("pilot"), QStringLiteral("handback") };
+		QString prog = resolveWindowsCommand(QStringLiteral("obuntu-computer"), args);
+		startDetachedNoWindow(prog, args);
 		return true;
 	}
 	return false;
@@ -484,6 +491,141 @@ bool disconnectWinWifi() {
 		WlanCloseHandle(hClient, nullptr);
 	}
 	return ok;
+}
+
+void triggerWindowsVoiceTyping() {
+	INPUT inputs[4]{};
+	inputs[0].type = INPUT_KEYBOARD;
+	inputs[0].ki.wVk = VK_LWIN;
+	inputs[1].type = INPUT_KEYBOARD;
+	inputs[1].ki.wVk = 'H';
+	inputs[2].type = INPUT_KEYBOARD;
+	inputs[2].ki.wVk = 'H';
+	inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+	inputs[3].type = INPUT_KEYBOARD;
+	inputs[3].ki.wVk = VK_LWIN;
+	inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+	SendInput(4, inputs, sizeof(INPUT));
+}
+
+QByteArray buildWinMicLevelStatusJson() {
+	QJsonArray cards;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	IMMDeviceEnumerator* pEnum = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+	                               __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) && pEnum) {
+		IMMDeviceCollection* pCol = nullptr;
+		if (SUCCEEDED(pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCol)) && pCol) {
+			UINT cnt = 0;
+			pCol->GetCount(&cnt);
+			for (UINT i = 0; i < cnt; ++i) {
+				IMMDevice* pDev = nullptr;
+				if (SUCCEEDED(pCol->Item(i, &pDev)) && pDev) {
+					QString friendly = QStringLiteral("Microphone");
+					IPropertyStore* pStore = nullptr;
+					if (SUCCEEDED(pDev->OpenPropertyStore(STGM_READ, &pStore)) && pStore) {
+						PROPVARIANT pv;
+						PropVariantInit(&pv);
+						if (SUCCEEDED(pStore->GetValue(kPkeyDeviceFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+							friendly = QString::fromWCharArray(pv.pwszVal);
+						}
+						PropVariantClear(&pv);
+						pStore->Release();
+					}
+					QJsonObject c;
+					c.insert(QStringLiteral("name"), friendly);
+					c.insert(QStringLiteral("codec"), QStringLiteral("WASAPI"));
+					cards.append(c);
+					pDev->Release();
+				}
+			}
+			pCol->Release();
+		}
+		pEnum->Release();
+	}
+	if (needUninit) CoUninitialize();
+	QJsonObject root;
+	root.insert(QStringLiteral("available"), !cards.isEmpty());
+	root.insert(QStringLiteral("enabled"), true);
+	root.insert(QStringLiteral("cards"), cards);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QByteArray buildWinVoiceMicsJson() {
+	QJsonArray mics;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	IMMDeviceEnumerator* pEnum = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+	                               __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) && pEnum) {
+		QString defId;
+		IMMDevice* pDef = nullptr;
+		if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eCapture, eConsole, &pDef)) && pDef) {
+			LPWSTR w = nullptr;
+			if (SUCCEEDED(pDef->GetId(&w)) && w) { defId = QString::fromWCharArray(w); CoTaskMemFree(w); }
+			pDef->Release();
+		}
+		IMMDeviceCollection* pCol = nullptr;
+		if (SUCCEEDED(pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCol)) && pCol) {
+			UINT cnt = 0;
+			pCol->GetCount(&cnt);
+			for (UINT i = 0; i < cnt; ++i) {
+				IMMDevice* pDev = nullptr;
+				if (SUCCEEDED(pCol->Item(i, &pDev)) && pDev) {
+					LPWSTR pId = nullptr;
+					QString devId;
+					if (SUCCEEDED(pDev->GetId(&pId)) && pId) { devId = QString::fromWCharArray(pId); CoTaskMemFree(pId); }
+					QString friendly = QStringLiteral("Microphone");
+					IPropertyStore* pStore = nullptr;
+					if (SUCCEEDED(pDev->OpenPropertyStore(STGM_READ, &pStore)) && pStore) {
+						PROPVARIANT pv;
+						PropVariantInit(&pv);
+						if (SUCCEEDED(pStore->GetValue(kPkeyDeviceFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+							friendly = QString::fromWCharArray(pv.pwszVal);
+						}
+						PropVariantClear(&pv);
+						pStore->Release();
+					}
+					QJsonObject m;
+					m.insert(QStringLiteral("id"), devId);
+					m.insert(QStringLiteral("name"), devId);
+					m.insert(QStringLiteral("description"), friendly);
+					m.insert(QStringLiteral("label"), friendly);
+					m.insert(QStringLiteral("default"), devId == defId);
+					mics.append(m);
+					pDev->Release();
+				}
+			}
+			pCol->Release();
+		}
+		pEnum->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return QJsonDocument(mics).toJson(QJsonDocument::Compact) + "\n";
+}
+
+float queryWinDefaultMicPeak() {
+	float peak = 0.0f;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	IMMDeviceEnumerator* pEnum = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+	                               __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) && pEnum) {
+		IMMDevice* pDev = nullptr;
+		if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eCapture, eConsole, &pDev)) && pDev) {
+			IAudioMeterInformation* pMeter = nullptr;
+			if (SUCCEEDED(pDev->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+			                             reinterpret_cast<void**>(&pMeter))) && pMeter) {
+				pMeter->GetPeakValue(&peak);
+				pMeter->Release();
+			}
+			pDev->Release();
+		}
+		pEnum->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return qBound(0.0f, peak, 1.0f);
 }
 
 QString resolveShortcutTargetExe(const QString& lnkPath) {
@@ -1691,8 +1833,9 @@ bool ScreencopyView::isCaptureEligible() const {
 }
 
 void ScreencopyView::setCaptureSource(const QVariant& s) {
+	if (m_src == s) return;
 	m_src = s;
-	emit changed();
+	emit captureSourceChanged();
 	if (isCaptureEligible()) {
 		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
 	}
@@ -1702,7 +1845,7 @@ void ScreencopyView::setCaptureSource(const QVariant& s) {
 void ScreencopyView::setLive(bool v) {
 	if (m_live == v) return;
 	m_live = v;
-	emit changed();
+	emit liveChanged();
 	updateCaptureTimer();
 	if (v && isCaptureEligible()) {
 		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
@@ -1714,7 +1857,7 @@ void ScreencopyView::onWindowVisibleChanged() {
 		m_timer.stop();
 		if (!m_frame.isNull()) {
 			m_frame = QImage();
-			emit changed();
+			emit hasContentChanged();
 		}
 	} else {
 		QTimer::singleShot(16, this, &ScreencopyView::captureFrame);
@@ -1736,7 +1879,7 @@ void ScreencopyView::itemChange(ItemChange change, const ItemChangeData& value) 
 			m_timer.stop();
 			if (!m_frame.isNull()) {
 				m_frame = QImage();
-				emit changed();
+				emit hasContentChanged();
 			}
 		}
 	}
@@ -1780,6 +1923,8 @@ void ScreencopyView::captureFrame() {
 	void* bits = nullptr;
 	HBITMAP bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
 	bool captured = false;
+	const bool hadBefore = !m_frame.isNull();
+	const QSize prevSrcSize = m_sourceSize;
 	if (bmp && bits) {
 		HGDIOBJ old = SelectObject(memDc, bmp);
 		// PW_RENDERFULLCONTENT (0x2) captures D3D11/Chromium/Electron/Firefox/Zen/GPUI windows cleanly!
@@ -1801,7 +1946,8 @@ void ScreencopyView::captureFrame() {
 	ReleaseDC(nullptr, screenDc);
 
 	if (captured) {
-		emit changed();
+		if (!hadBefore) emit hasContentChanged();
+		if (m_sourceSize != prevSrcSize) emit sourceSizeChanged();
 		update();
 	}
 #endif
@@ -1929,7 +2075,7 @@ void PanelWindow::setQsScreen(QsScreen* s) {
 void PanelWindow::setExclusiveZone(int z) {
 	if (m_exclusiveZone != z) {
 		m_exclusiveZone = z;
-		emit layoutChanged();
+		emit exclusiveZoneChanged();
 		if (isVisible()) syncGeometry();
 	}
 }
@@ -1937,7 +2083,7 @@ void PanelWindow::setExclusiveZone(int z) {
 void PanelWindow::setExclusionMode(int m) {
 	if (m_exclusionMode != m) {
 		m_exclusionMode = m;
-		emit layoutChanged();
+		emit exclusionModeChanged();
 		if (isVisible()) syncGeometry();
 	}
 }
@@ -1951,7 +2097,7 @@ void PanelWindow::setAboveWindows(bool v) {
 			if (!m_focusable) fl |= Qt::WindowDoesNotAcceptFocus;
 			setFlags(fl);
 		}
-		emit layoutChanged();
+		emit aboveWindowsChanged();
 		if (isVisible()) applyWin32PanelFlags(false);
 	}
 }
@@ -1966,7 +2112,7 @@ void PanelWindow::setFocusable(bool v) {
 			if (!m_focusable) fl |= Qt::WindowDoesNotAcceptFocus;
 			setFlags(fl);
 		}
-		emit layoutChanged();
+		emit focusableChanged();
 		if (isVisible()) applyWin32PanelFlags(m_focusable);
 	}
 }
@@ -1977,7 +2123,7 @@ void PanelWindow::setMask(QsRegion* r) {
 		if (m_mask) {
 			m_mask->connectChangeSignals(this, SLOT(refreshMaskFlags()));
 		}
-		emit layoutChanged();
+		emit maskChanged();
 		if (isVisible()) applyWin32PanelFlags(false);
 	}
 }
@@ -1989,7 +2135,7 @@ void PanelWindow::refreshMaskFlags() {
 void PanelWindow::setImplicitWidth(int w) {
 	if (m_implicitWidth != w) {
 		m_implicitWidth = w;
-		emit layoutChanged();
+		emit implicitWidthChanged();
 		if (isVisible()) syncGeometry();
 	}
 }
@@ -1997,7 +2143,7 @@ void PanelWindow::setImplicitWidth(int w) {
 void PanelWindow::setImplicitHeight(int h) {
 	if (m_implicitHeight != h) {
 		m_implicitHeight = h;
-		emit layoutChanged();
+		emit implicitHeightChanged();
 		if (isVisible()) syncGeometry();
 	}
 }
@@ -2068,6 +2214,8 @@ void PanelWindow::showEvent(QShowEvent* ev) {
 void PanelWindow::hideEvent(QHideEvent* ev) {
 	unregisterAppBar();
 	QQuickWindow::hideEvent(ev);
+	// Release D3D11 swapchain & textures immediately for closed overlays (slashes idle Private RAM!)
+	releaseResources();
 	scheduleIdleTrim();
 }
 
@@ -2258,6 +2406,7 @@ void FloatingWindow::showEvent(QShowEvent* ev) {
 
 void FloatingWindow::hideEvent(QHideEvent* ev) {
 	QQuickWindow::hideEvent(ev);
+	releaseResources();
 	scheduleIdleTrim();
 }
 
@@ -2409,6 +2558,7 @@ void PopupWindow::showEvent(QShowEvent* ev) {
 void PopupWindow::hideEvent(QHideEvent* ev) {
 	syncGrabRegistration();
 	QQuickWindow::hideEvent(ev);
+	releaseResources();
 	scheduleIdleTrim();
 }
 
@@ -2575,8 +2725,9 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 3. Native in-process AI usage bar poll (`obuntu-ai-usage bar --json` — eliminates 15s subprocess!)
-	if (first == QStringLiteral("obuntu-ai-usage")) {
+	// 3. Native in-process AI usage bar poll (`obuntu-ai-usage bar --json` — eliminates 15s subprocess;
+	//    let `obuntu-ai-usage --json --fresh` from AiHubOverlay pass through to `obuntu-win.exe`!)
+	if (first == QStringLiteral("obuntu-ai-usage") && m_command.contains(QStringLiteral("bar"))) {
 		QByteArray out("{\"show\":false}\n");
 		QFile f(obuntuRootDir() + QStringLiteral("\\ai\\usage-bar.json"));
 		if (f.open(QIODevice::ReadOnly)) {
@@ -2829,14 +2980,83 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 18. Native in-process Voice / Dictate startup probe (`voiceProc` — zero WSL bash spawn!)
-	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
-	    && joined.contains(QStringLiteral("obuntu-dictate status"))) {
-		finishBuiltinImmediate(QByteArray("stopped\nno\n"));
+	// 18. Native Win32 Microphone Meter (`obuntu-mic-level`) & Voice Mics (`obuntu-voice mics --json`)
+	if (first == QStringLiteral("obuntu-mic-level")) {
+		if (m_command.value(1) == QStringLiteral("status")) {
+			finishBuiltinImmediate(buildWinMicLevelStatusJson());
+			return true;
+		}
+		if (m_command.value(1) == QStringLiteral("on") || m_command.value(1) == QStringLiteral("off")) {
+			finishBuiltinImmediate(QByteArray());
+			return true;
+		}
+		if (m_command.value(1) == QStringLiteral("test")) {
+			int ticksLeft = 50; // 5 seconds @ 100ms
+			auto state = std::make_shared<QPair<int, float>>(0, 0.0f); // (clippedCount, maxPeak)
+			m_builtinTimer = new QTimer(this);
+			connect(m_builtinTimer, &QTimer::timeout, this, [this, ticksLeft, state]() mutable {
+				if (!m_running) return;
+				const float peak = queryWinDefaultMicPeak();
+				if (peak > state->second) state->second = peak;
+				const double db = (peak > 0.0005f) ? qBound(-60.0, 20.0 * std::log10(static_cast<double>(peak)), 0.0) : -60.0;
+				const int clipped = (peak >= 0.98f) ? 1 : 0;
+				state->first += clipped;
+				emitStdoutBytes(QStringLiteral("{\"level\":%1,\"clipped\":%2}\n").arg(db, 0, 'f', 1).arg(clipped).toUtf8(), false);
+				if (--ticksLeft <= 0) {
+					QString verdict = QStringLiteral("Your microphone sounds clear.");
+					if (state->first > 2) verdict = QStringLiteral("Clipping detected — lower your microphone input level slightly.");
+					else if (state->second < 0.01f) verdict = QStringLiteral("Very quiet — check microphone mute or move closer.");
+					emitStdoutBytes(QStringLiteral("{\"text\":\"%1\"}\n").arg(verdict).toUtf8(), true);
+					if (m_builtinTimer) { m_builtinTimer->stop(); m_builtinTimer->deleteLater(); m_builtinTimer = nullptr; }
+					m_running = false;
+					emit runningChanged();
+					emit exited(0, 0);
+				}
+			});
+			m_builtinTimer->start(100);
+			emit started();
+			return true;
+		}
+	}
+	if (first == QStringLiteral("obuntu-voice") && m_command.value(1) == QStringLiteral("mics")) {
+		finishBuiltinImmediate(buildWinVoiceMicsJson());
 		return true;
 	}
 
-	// 19. Direct shell snippets (Lock, Suspend, Reboot, Poweroff, AI Usage trigger)
+	// 19. Native Voice / Speech / Dictation probes (`QuickPanel -> Voice`, `PilotPanel`, `VoiceProfiles`, `DictateHud`)
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("obuntu-dictate status"))) {
+		finishBuiltinImmediate(QByteArray("ready (Windows Speech)\nyes\n"));
+		return true;
+	}
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("obuntu-voice status --json"))) {
+		const QByteArray statusLine = R"({"always_on":false,"alt_space_backend":"voice","service":{"listening":false,"ready":true}})";
+		const QByteArray voicesLine = R"({"speak_replies":false,"installed":true,"voices":[{"id":"win-sapi","name":"Windows Speech"}]})";
+		finishBuiltinImmediate(statusLine + "\n" + voicesLine + "\n");
+		return true;
+	}
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("obuntu-voice profile list --json"))) {
+		finishBuiltinImmediate(QByteArray("{\"profiles\":[],\"supported\":true}\n"));
+		return true;
+	}
+	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
+	    && joined.contains(QStringLiteral("pgrep -x hyprlock"))) {
+		finishBuiltinImmediate(isWindowsSessionLocked() ? QByteArray("1\n") : QByteArray("0\n"));
+		return true;
+	}
+	if (first == QStringLiteral("test") && joined.contains(QStringLiteral("obuntu-ai-studio"))) {
+		const bool hasStudio = QFileInfo::exists(obuntuRootDir() + QStringLiteral("\\bin\\obuntu-ai-studio.exe"));
+		finishBuiltinImmediate(QByteArray(), hasStudio ? 0 : 1);
+		return true;
+	}
+	if (first == QStringLiteral("obuntu-cooling")) {
+		finishBuiltinImmediate(QByteArray());
+		return true;
+	}
+
+	// 20. Direct shell snippets (Lock, Suspend, Reboot, Poweroff, AI Usage trigger, Pilot handback)
 	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
 	    && m_command.size() >= 3 && tryHandleDirectShellSnippet(m_command[2])) {
 		finishBuiltinImmediate(QByteArray());
@@ -2888,11 +3108,19 @@ void QsProcess::startProc() {
 		if (auto* sp = qobject_cast<SplitParser*>(m_stdout)) sp->flush();
 		if (auto* sc = qobject_cast<StdioCollector*>(m_stderr)) sc->finish();
 		if (auto* sp = qobject_cast<SplitParser*>(m_stderr)) sp->flush();
+		if (m_proc) {
+			m_proc->deleteLater();
+			m_proc = nullptr;
+		}
 		m_running = false;
 		emit runningChanged();
 		emit exited(code, static_cast<int>(st));
 	});
 	connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+		if (m_proc) {
+			m_proc->deleteLater();
+			m_proc = nullptr;
+		}
 		m_running = false;
 		emit runningChanged();
 		emit exited(127, 0);
@@ -2921,12 +3149,32 @@ void QsProcess::stopProc() {
 }
 
 // ============================================================================
-// FileView (With transparent Linux -> Windows path translation + setText)
+// FileView (Transparent Linux -> Windows paths + parent-dir watch for trigger/HUD creation!)
 // ============================================================================
 FileView::FileView(QObject* parent) : QObject(parent) {
 	connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this]() {
+		const QString rp = resolvedPath();
+		QFileInfo fi(rp);
+		if (fi.exists()) {
+			m_lastMtimeMs = fi.lastModified().toMSecsSinceEpoch();
+			m_lastSize = fi.size();
+		}
 		attachWatch();
 		emit fileChanged();
+	});
+	connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
+		const QString rp = resolvedPath();
+		if (rp.isEmpty()) return;
+		QFileInfo fi(rp);
+		if (!fi.exists()) return;
+		const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
+		const qint64 sz = fi.size();
+		if (mtime != m_lastMtimeMs || sz != m_lastSize) {
+			m_lastMtimeMs = mtime;
+			m_lastSize = sz;
+			attachWatch();
+			emit fileChanged();
+		}
 	});
 }
 
@@ -2937,6 +3185,8 @@ QString FileView::resolvedPath() const {
 void FileView::setPath(const QString& p) {
 	if (m_path != p) {
 		m_path = p;
+		m_lastMtimeMs = -1;
+		m_lastSize = -1;
 		emit pathChanged();
 		if (m_complete) {
 			attachWatch();
@@ -2961,9 +3211,16 @@ void FileView::componentComplete() {
 
 void FileView::attachWatch() {
 	if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
+	if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
 	const QString rp = resolvedPath();
-	if (m_watch && !rp.isEmpty() && QFileInfo::exists(rp)) {
+	if (!m_watch || rp.isEmpty()) return;
+	QFileInfo fi(rp);
+	if (fi.exists()) {
 		m_watcher.addPath(rp);
+	}
+	const QString parentDir = fi.absolutePath();
+	if (!parentDir.isEmpty() && QDir(parentDir).exists()) {
+		m_watcher.addPath(parentDir);
 	}
 }
 
@@ -2975,6 +3232,9 @@ void FileView::reload() {
 		emit loadFailed(1);
 		return;
 	}
+	QFileInfo fi(rp);
+	m_lastMtimeMs = fi.lastModified().toMSecsSinceEpoch();
+	m_lastSize = fi.size();
 	m_text = QString::fromUtf8(f.readAll());
 	attachWatch();
 	emit loaded();
@@ -3123,6 +3383,57 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 	if (list.isEmpty()) return;
 
 	if (tryHandleInProcessIpcCommand(list.first(), list.mid(1))) return;
+
+	// Native 0ms clipboard copy (`wl-copy -- <text>` from AiOverlay & AiHubOverlay)
+	if (list.first() == QStringLiteral("wl-copy")) {
+		QStringList parts;
+		bool afterSep = false;
+		for (int i = 1; i < list.size(); ++i) {
+			if (!afterSep && list[i] == QStringLiteral("--")) { afterSep = true; continue; }
+			if (!afterSep && list[i].startsWith(QLatin1Char('-'))) continue;
+			parts.append(list[i]);
+		}
+		if (auto* cb = QGuiApplication::clipboard()) {
+			cb->setText(parts.join(QLatin1Char(' ')));
+		}
+		return;
+	}
+
+	// Native 0ms atomic decision write for ComputerOverlay.qml approval cards (`confirm.resp.json`)
+	if (list.first() == QStringLiteral("sh") && list.size() >= 7 && list[1] == QStringLiteral("-c")
+	    && list[2].contains(QStringLiteral("mv -f")) && list[3] == QStringLiteral("_")) {
+		const QString payload = list[4];
+		const QString tmp = translateLinuxPath(list[5]);
+		const QString dst = translateLinuxPath(list[6]);
+		QDir().mkpath(QFileInfo(dst).absolutePath());
+		QFile f(tmp);
+		if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+			f.write(payload.toUtf8());
+			f.write("\n");
+			f.close();
+			QFile::remove(dst);
+			QFile::rename(tmp, dst);
+		}
+		return;
+	}
+
+	// Instant in-process overlay opens for AI Hub & Voice Profiles
+	if (list.first() == QStringLiteral("obuntu-voice-profiles")) {
+		QTimer::singleShot(0, qGuiApp, []() {
+			bool ok = false;
+			IpcHandler::invokeTarget(QStringLiteral("voiceprofiles"), QStringLiteral("open"), {}, &ok);
+		});
+		return;
+	}
+	if (list.first() == QStringLiteral("obuntu-ai") && list.value(1) == QStringLiteral("panel")) {
+		const QString tab = list.value(2);
+		QTimer::singleShot(0, qGuiApp, [tab]() {
+			bool ok = false;
+			IpcHandler::invokeTarget(QStringLiteral("aihub"), QStringLiteral("open"), { tab }, &ok);
+		});
+		return;
+	}
+
 #ifdef _WIN32
 	// Native 0ms screen brightness slider from QuickPanel -> Power
 	if (list.first() == QStringLiteral("obuntu-osd") && list.size() >= 4
@@ -3132,10 +3443,24 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 		if (ok) setWindowsBrightnessPct(pct);
 		return;
 	}
+	// Voice typing / dictation fallback: trigger Windows 11 Voice Typing (Win+H)
+	if ((list.first() == QStringLiteral("obuntu-dictate") && (list.value(1) == QStringLiteral("toggle") || list.value(1) == QStringLiteral("start")))
+	    || (list.first() == QStringLiteral("obuntu-voice") && list.value(1) == QStringLiteral("toggle"))
+	    || (list.first() == QStringLiteral("obuntu-computer") && list.value(1) == QStringLiteral("voice"))) {
+		QTimer::singleShot(80, qGuiApp, []() { triggerWindowsVoiceTyping(); });
+		return;
+	}
 #endif
 	if ((list.first() == QStringLiteral("bash") || list.first() == QStringLiteral("sh"))
-	    && list.size() >= 3 && tryHandleDirectShellSnippet(list[2])) {
-		return;
+	    && list.size() >= 3) {
+		const QString snippet = list[2].trimmed();
+#ifdef _WIN32
+		if (snippet == QStringLiteral("obuntu-dictate toggle") || snippet == QStringLiteral("obuntu-dictate start")) {
+			QTimer::singleShot(80, qGuiApp, []() { triggerWindowsVoiceTyping(); });
+			return;
+		}
+#endif
+		if (tryHandleDirectShellSnippet(snippet)) return;
 	}
 
 	QStringList args = list.mid(1);

@@ -316,12 +316,12 @@ private:
 
 class ScreencopyView : public QQuickPaintedItem {
 	Q_OBJECT
-	Q_PROPERTY(QVariant captureSource READ captureSource WRITE setCaptureSource NOTIFY changed)
-	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY changed)
-	Q_PROPERTY(bool paintCursor READ paintCursor WRITE setPaintCursor NOTIFY changed)
-	Q_PROPERTY(QSizeF constraintSize READ constraintSize WRITE setConstraintSize NOTIFY changed)
-	Q_PROPERTY(bool hasContent READ hasContent NOTIFY changed)
-	Q_PROPERTY(QSize sourceSize READ sourceSize NOTIFY changed)
+	Q_PROPERTY(QVariant captureSource READ captureSource WRITE setCaptureSource NOTIFY captureSourceChanged)
+	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY liveChanged)
+	Q_PROPERTY(bool paintCursor READ paintCursor WRITE setPaintCursor NOTIFY paintCursorChanged)
+	Q_PROPERTY(QSizeF constraintSize READ constraintSize WRITE setConstraintSize NOTIFY constraintSizeChanged)
+	Q_PROPERTY(bool hasContent READ hasContent NOTIFY hasContentChanged)
+	Q_PROPERTY(QSize sourceSize READ sourceSize NOTIFY sourceSizeChanged)
 public:
 	explicit ScreencopyView(QQuickItem* parent = nullptr);
 	~ScreencopyView() override;
@@ -330,9 +330,9 @@ public:
 	bool live() const { return m_live; }
 	void setLive(bool v);
 	bool paintCursor() const { return m_cursor; }
-	void setPaintCursor(bool v) { m_cursor = v; emit changed(); }
+	void setPaintCursor(bool v) { if (m_cursor != v) { m_cursor = v; emit paintCursorChanged(); } }
 	QSizeF constraintSize() const { return m_constraintSize; }
-	void setConstraintSize(const QSizeF& sz) { if (m_constraintSize != sz) { m_constraintSize = sz; emit changed(); } }
+	void setConstraintSize(const QSizeF& sz) { if (m_constraintSize != sz) { m_constraintSize = sz; emit constraintSizeChanged(); } }
 	bool hasContent() const { return !m_frame.isNull(); }
 	QSize sourceSize() const { return m_sourceSize; }
 	Q_INVOKABLE void captureFrame();
@@ -340,7 +340,12 @@ public:
 protected:
 	void itemChange(ItemChange change, const ItemChangeData& value) override;
 signals:
-	void changed();
+	void captureSourceChanged();
+	void liveChanged();
+	void paintCursorChanged();
+	void constraintSizeChanged();
+	void hasContentChanged();
+	void sourceSizeChanged();
 private:
 	bool isCaptureEligible() const;
 	void onWindowVisibleChanged();
@@ -433,13 +438,13 @@ class PanelWindow : public QQuickWindow {
 	Q_PROPERTY(QsScreen* screen READ qsScreen WRITE setQsScreen NOTIFY qsScreenChanged)
 	Q_PROPERTY(QsAnchors* anchors READ anchors CONSTANT)
 	Q_PROPERTY(QsMargins* margins READ margins CONSTANT)
-	Q_PROPERTY(int exclusiveZone READ exclusiveZone WRITE setExclusiveZone NOTIFY layoutChanged)
-	Q_PROPERTY(int exclusionMode READ exclusionMode WRITE setExclusionMode NOTIFY layoutChanged)
-	Q_PROPERTY(bool aboveWindows READ aboveWindows WRITE setAboveWindows NOTIFY layoutChanged)
-	Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY layoutChanged)
-	Q_PROPERTY(int implicitWidth READ implicitWidth WRITE setImplicitWidth NOTIFY layoutChanged)
-	Q_PROPERTY(int implicitHeight READ implicitHeight WRITE setImplicitHeight NOTIFY layoutChanged)
-	Q_PROPERTY(QsRegion* mask READ mask WRITE setMask NOTIFY layoutChanged)
+	Q_PROPERTY(int exclusiveZone READ exclusiveZone WRITE setExclusiveZone NOTIFY exclusiveZoneChanged)
+	Q_PROPERTY(int exclusionMode READ exclusionMode WRITE setExclusionMode NOTIFY exclusionModeChanged)
+	Q_PROPERTY(bool aboveWindows READ aboveWindows WRITE setAboveWindows NOTIFY aboveWindowsChanged)
+	Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY focusableChanged)
+	Q_PROPERTY(int implicitWidth READ implicitWidth WRITE setImplicitWidth NOTIFY implicitWidthChanged)
+	Q_PROPERTY(int implicitHeight READ implicitHeight WRITE setImplicitHeight NOTIFY implicitHeightChanged)
+	Q_PROPERTY(QsRegion* mask READ mask WRITE setMask NOTIFY maskChanged)
 public:
 	explicit PanelWindow(QWindow* parent = nullptr);
 	~PanelWindow() override;
@@ -469,7 +474,13 @@ public:
 	static void ensureWorkAreasIntact();
 signals:
 	void qsScreenChanged();
-	void layoutChanged();
+	void exclusiveZoneChanged();
+	void exclusionModeChanged();
+	void aboveWindowsChanged();
+	void focusableChanged();
+	void implicitWidthChanged();
+	void implicitHeightChanged();
+	void maskChanged();
 protected:
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
@@ -742,6 +753,8 @@ private:
 	bool m_watch = false;
 	bool m_printErrors = true;
 	bool m_complete = false;
+	qint64 m_lastMtimeMs = -1;
+	qint64 m_lastSize = -1;
 	QFileSystemWatcher m_watcher;
 };
 
@@ -1165,12 +1178,12 @@ class PolkitAgent : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(bool active READ active CONSTANT)
 	Q_PROPERTY(bool isRegistered READ isRegistered NOTIFY isRegisteredChanged)
-	Q_PROPERTY(QVariant flow READ flow NOTIFY flowChanged)
+	Q_PROPERTY(QObject* flow READ flow NOTIFY flowChanged)
 public:
 	explicit PolkitAgent(QObject* parent = nullptr) : QObject(parent) {}
 	bool active() const { return false; }
 	bool isRegistered() const { return true; }
-	QVariant flow() const { return QVariant(); }
+	QObject* flow() const { return nullptr; }
 signals:
 	void isRegisteredChanged();
 	void flowChanged();
