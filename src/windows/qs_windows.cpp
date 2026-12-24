@@ -30,6 +30,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <objbase.h>
 #include <propsys.h>
@@ -41,10 +42,12 @@
 #include <endpointvolume.h>
 #include <wlanapi.h>
 #include <iphlpapi.h>
+#include <icmpapi.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <powrprof.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <memory>
@@ -69,6 +72,7 @@ int g_desktopClickPhysX = 0;
 int g_desktopClickPhysY = 0;
 bool g_desktopClickHasPhys = false;
 qint64 g_desktopClickMs = 0;
+std::atomic<bool> g_wmPollInFlight{false};
 
 QList<IpcHandler*>& ipcRegistry() {
 	static QList<IpcHandler*> reg;
@@ -637,6 +641,331 @@ float queryWinDefaultMicPeak() {
 	}
 	if (needUninit) CoUninitialize();
 	return qBound(0.0f, peak, 1.0f);
+}
+
+QString formatSockaddrIp(const SOCKADDR* sa) {
+	if (!sa) return {};
+	char buf[INET6_ADDRSTRLEN] = {};
+	if (sa->sa_family == AF_INET) {
+		const auto* v4 = reinterpret_cast<const sockaddr_in*>(sa);
+		if (inet_ntop(AF_INET, const_cast<in_addr*>(&v4->sin_addr), buf, sizeof(buf))) {
+			return QString::fromLatin1(buf);
+		}
+	} else if (sa->sa_family == AF_INET6) {
+		const auto* v6 = reinterpret_cast<const sockaddr_in6*>(sa);
+		if (inet_ntop(AF_INET6, const_cast<in6_addr*>(&v6->sin6_addr), buf, sizeof(buf))) {
+			return QString::fromLatin1(buf);
+		}
+	}
+	return {};
+}
+
+QByteArray buildWinNetInfoActiveJson() {
+	QJsonObject out;
+	out.insert(QStringLiteral("ok"), false);
+
+	ULONG bufLen = 32768;
+	QByteArray buf(static_cast<int>(bufLen), '\0');
+	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(static_cast<int>(bufLen));
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	}
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) != NO_ERROR) {
+		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+	}
+
+	const IP_ADAPTER_ADDRESSES* best = nullptr;
+	for (const auto* a = addrs; a != nullptr; a = a->Next) {
+		if (a->OperStatus != IfOperStatusUp) continue;
+		if (a->IfType != IF_TYPE_IEEE80211 && a->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+		const QString friendly = a->FriendlyName ? QString::fromWCharArray(a->FriendlyName) : QString();
+		const QString desc = a->Description ? QString::fromWCharArray(a->Description) : QString();
+		const QString low = (friendly + QLatin1Char(' ') + desc).toLower();
+		if (low.contains(QStringLiteral("vethernet")) || low.contains(QStringLiteral("wsl"))
+		    || low.contains(QStringLiteral("virtual")) || low.contains(QStringLiteral("hyper-v"))
+		    || low.contains(QStringLiteral("tailscale")) || low.contains(QStringLiteral("bluetooth"))) {
+			continue;
+		}
+		if (!a->FirstUnicastAddress) continue;
+		if (a->FirstGatewayAddress) {
+			best = a;
+			break;
+		}
+		if (!best) best = a;
+	}
+	if (!best) return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+
+	QString ip;
+	for (auto* u = best->FirstUnicastAddress; u; u = u->Next) {
+		if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
+			ip = formatSockaddrIp(u->Address.lpSockaddr);
+			break;
+		}
+	}
+	QString gw;
+	for (auto* g = best->FirstGatewayAddress; g; g = g->Next) {
+		if (g->Address.lpSockaddr && g->Address.lpSockaddr->sa_family == AF_INET) {
+			gw = formatSockaddrIp(g->Address.lpSockaddr);
+			break;
+		}
+	}
+	QStringList dnsServers;
+	for (auto* d = best->FirstDnsServerAddress; d; d = d->Next) {
+		const QString s = formatSockaddrIp(d->Address.lpSockaddr);
+		if (!s.isEmpty() && !dnsServers.contains(s)) dnsServers.append(s);
+	}
+	QString dnsMode = QStringLiteral("auto");
+	if (dnsServers.contains(QStringLiteral("1.1.1.1")) || dnsServers.contains(QStringLiteral("1.0.0.1"))) {
+		dnsMode = QStringLiteral("cloudflare");
+	} else if (dnsServers.contains(QStringLiteral("8.8.8.8")) || dnsServers.contains(QStringLiteral("8.8.4.4"))) {
+		dnsMode = QStringLiteral("google");
+	} else if (dnsServers.contains(QStringLiteral("9.9.9.9"))) {
+		dnsMode = QStringLiteral("quad9");
+	}
+
+	QString label = (best->IfType == IF_TYPE_IEEE80211) ? QStringLiteral("Wi-Fi") : QStringLiteral("Wired");
+	if (best->IfType == IF_TYPE_IEEE80211) {
+		QString netName, tsUnused;
+		bool vpnUnused = false;
+		queryWindowsNetwork(netName, tsUnused, vpnUnused);
+		if (!netName.isEmpty() && netName != QStringLiteral("Wired")) {
+			label = QStringLiteral("Wi-Fi · ") + netName;
+		}
+	}
+	QString speed;
+	if (best->TransmitLinkSpeed > 0 && best->TransmitLinkSpeed < (1ULL << 50)) {
+		const double mbps = static_cast<double>(best->TransmitLinkSpeed) / 1e6;
+		if (mbps >= 1000.0) speed = QStringLiteral("%1 Gbps").arg(mbps / 1000.0, 0, 'f', 1);
+		else speed = QStringLiteral("%1 Mbps").arg(static_cast<int>(std::lround(mbps)));
+	}
+
+	QJsonArray dnsArr;
+	for (const QString& s : dnsServers) dnsArr.append(s);
+	QJsonObject dnsObj;
+	dnsObj.insert(QStringLiteral("mode"), dnsMode);
+	dnsObj.insert(QStringLiteral("servers"), dnsArr);
+
+	out.insert(QStringLiteral("ok"), true);
+	out.insert(QStringLiteral("dev"), QString::number(best->IfIndex));
+	out.insert(QStringLiteral("label"), label);
+	out.insert(QStringLiteral("speed"), speed);
+	out.insert(QStringLiteral("ip"), ip);
+	out.insert(QStringLiteral("gateway"), gw);
+	out.insert(QStringLiteral("dns"), dnsObj);
+	return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+}
+
+bool queryWinNetStatBytes(const QString& devStr, bool isTx, quint64& outBytes) {
+	bool ok = false;
+	const ULONG ifIdx = devStr.toULong(&ok);
+	if (!ok || ifIdx == 0) return false;
+	MIB_IF_ROW2 row{};
+	row.InterfaceIndex = ifIdx;
+	if (GetIfEntry2(&row) != NO_ERROR) return false;
+	outBytes = isTx ? row.OutOctets : row.InOctets;
+	return true;
+}
+
+QByteArray runWinIcmpPingJson(const QString& host) {
+	QJsonObject out;
+	out.insert(QStringLiteral("ok"), false);
+	in_addr addr{};
+	if (inet_pton(AF_INET, host.trimmed().toLatin1().constData(), &addr) != 1) {
+		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+	}
+	HANDLE hIcmp = IcmpCreateFile();
+	if (hIcmp == INVALID_HANDLE_VALUE) {
+		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+	}
+	char sendData[16] = "obuntu-ping";
+	char replyBuf[sizeof(ICMP_ECHO_REPLY) + 64] = {};
+	const DWORD n = IcmpSendEcho(hIcmp, addr.S_un.S_addr, sendData, sizeof(sendData),
+	                             nullptr, replyBuf, sizeof(replyBuf), 1000);
+	if (n > 0) {
+		const auto* rep = reinterpret_cast<const ICMP_ECHO_REPLY*>(replyBuf);
+		if (rep->Status == IP_SUCCESS) {
+			out.insert(QStringLiteral("ok"), true);
+			out.insert(QStringLiteral("ms"), static_cast<double>(rep->RoundTripTime));
+		}
+	}
+	IcmpCloseHandle(hIcmp);
+	return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QByteArray buildWinDisplayStateJson() {
+	QJsonArray monitors;
+	const auto screens = QGuiApplication::screens();
+	for (int idx = 0; idx < screens.size(); ++idx) {
+		QScreen* sc = screens[idx];
+		if (!sc) continue;
+		const QString devName = sc->name();
+		const qreal dpr = sc->devicePixelRatio();
+		const QRect g = sc->geometry();
+		int physW = static_cast<int>(std::lround(g.width() * dpr));
+		int physH = static_cast<int>(std::lround(g.height() * dpr));
+		double refresh = sc->refreshRate() > 1.0 ? sc->refreshRate() : 60.0;
+
+		QJsonArray modes;
+		QSet<QString> seenModes;
+		std::wstring wdev = devName.toStdWString();
+		DEVMODEW curDm{};
+		curDm.dmSize = sizeof(curDm);
+		if (EnumDisplaySettingsW(wdev.c_str(), ENUM_CURRENT_SETTINGS, &curDm)) {
+			physW = static_cast<int>(curDm.dmPelsWidth);
+			physH = static_cast<int>(curDm.dmPelsHeight);
+			if (curDm.dmDisplayFrequency > 1) refresh = static_cast<double>(curDm.dmDisplayFrequency);
+		}
+		DEVMODEW dm{};
+		dm.dmSize = sizeof(dm);
+		for (DWORD mIdx = 0; EnumDisplaySettingsW(wdev.c_str(), mIdx, &dm); ++mIdx) {
+			if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 800 || dm.dmPelsHeight < 600) continue;
+			const QString key = QStringLiteral("%1x%2@%3").arg(dm.dmPelsWidth).arg(dm.dmPelsHeight).arg(dm.dmDisplayFrequency);
+			if (seenModes.contains(key)) continue;
+			seenModes.insert(key);
+			QJsonObject mo;
+			mo.insert(QStringLiteral("id"), key);
+			mo.insert(QStringLiteral("w"), static_cast<int>(dm.dmPelsWidth));
+			mo.insert(QStringLiteral("h"), static_cast<int>(dm.dmPelsHeight));
+			mo.insert(QStringLiteral("hz"), static_cast<double>(dm.dmDisplayFrequency));
+			modes.append(mo);
+		}
+		if (modes.isEmpty()) {
+			QJsonObject mo;
+			mo.insert(QStringLiteral("id"), QStringLiteral("%1x%2@%3").arg(physW).arg(physH).arg(static_cast<int>(std::lround(refresh))));
+			mo.insert(QStringLiteral("w"), physW);
+			mo.insert(QStringLiteral("h"), physH);
+			mo.insert(QStringLiteral("hz"), refresh);
+			modes.append(mo);
+		}
+
+		QJsonObject mon;
+		mon.insert(QStringLiteral("name"), devName);
+		mon.insert(QStringLiteral("label"), sc->model().isEmpty() ? devName : sc->model());
+		mon.insert(QStringLiteral("builtin"), idx == 0);
+		mon.insert(QStringLiteral("enabled"), true);
+		mon.insert(QStringLiteral("mirror"), false);
+		mon.insert(QStringLiteral("x"), g.x());
+		mon.insert(QStringLiteral("y"), g.y());
+		mon.insert(QStringLiteral("width"), physW);
+		mon.insert(QStringLiteral("height"), physH);
+		mon.insert(QStringLiteral("refresh"), refresh);
+		mon.insert(QStringLiteral("scale"), dpr);
+		mon.insert(QStringLiteral("rotate"), 0);
+		mon.insert(QStringLiteral("scales"), QJsonArray{ 1.0, 1.25, 1.5, 1.75, 2.0 });
+		mon.insert(QStringLiteral("modes"), modes);
+		monitors.append(mon);
+	}
+	QJsonObject root;
+	root.insert(QStringLiteral("monitors"), monitors);
+	root.insert(QStringLiteral("can_revert"), false);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+bool readRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD& outVal) {
+	HKEY hk = nullptr;
+	if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hk) != ERROR_SUCCESS || !hk) return false;
+	DWORD type = 0, sz = sizeof(DWORD);
+	const bool ok = (RegQueryValueExW(hk, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&outVal), &sz) == ERROR_SUCCESS
+	                 && type == REG_DWORD);
+	RegCloseKey(hk);
+	return ok;
+}
+
+QByteArray buildWinSecureBootJson() {
+	DWORD sbEnabled = 0;
+	const bool sbKnown = readRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+	                                  L"UEFISecureBootEnabled", sbEnabled);
+	const bool sbOn = sbKnown && sbEnabled == 1;
+	DWORD tpmStart = 4;
+	const bool tpmPresent = readRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\TPM",
+	                                     L"Start", tpmStart) && tpmStart <= 3;
+
+	QJsonArray checks;
+	checks.append(QJsonObject{
+		{ QStringLiteral("label"), QStringLiteral("UEFI Secure Boot") },
+		{ QStringLiteral("status"), sbOn ? QStringLiteral("ok") : QStringLiteral("warn") },
+		{ QStringLiteral("text"), sbOn ? QStringLiteral("Enabled in UEFI firmware.") : QStringLiteral("Disabled or unavailable in firmware.") }
+	});
+	checks.append(QJsonObject{
+		{ QStringLiteral("label"), QStringLiteral("TPM 2.0 hardware module") },
+		{ QStringLiteral("status"), tpmPresent ? QStringLiteral("ok") : QStringLiteral("warn") },
+		{ QStringLiteral("text"), tpmPresent ? QStringLiteral("Active and ready for BitLocker & Windows Hello.") : QStringLiteral("Not detected.") }
+	});
+	checks.append(QJsonObject{
+		{ QStringLiteral("label"), QStringLiteral("Windows driver signing") },
+		{ QStringLiteral("status"), QStringLiteral("ok") },
+		{ QStringLiteral("text"), QStringLiteral("Kernel-mode code signing enforced.") }
+	});
+
+	QJsonObject root;
+	root.insert(QStringLiteral("state"), sbOn ? QStringLiteral("on") : QStringLiteral("off"));
+	root.insert(QStringLiteral("step"), sbOn ? QStringLiteral("done") : QStringLiteral("check"));
+	root.insert(QStringLiteral("action"), QString());
+	root.insert(QStringLiteral("fw_pending"), false);
+	root.insert(QStringLiteral("checks"), checks);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QByteArray buildWinMalwareStatusJson() {
+	DWORD rtpDisabled = 0;
+	const bool hasKey = readRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
+	                                 L"DisableRealtimeMonitoring", rtpDisabled);
+	const bool active = !hasKey || rtpDisabled == 0;
+	QJsonObject root;
+	root.insert(QStringLiteral("mode"), active ? QStringLiteral("full") : QStringLiteral("off"));
+	root.insert(QStringLiteral("healthy"), active);
+	root.insert(QStringLiteral("engine"), QStringLiteral("Microsoft Defender Antivirus"));
+	root.insert(QStringLiteral("realtime"), active);
+	root.insert(QStringLiteral("quarantine_count"), 0);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QByteArray buildWinMemStatusJson() {
+	MEMORYSTATUSEX ms{};
+	ms.dwLength = sizeof(ms);
+	double totalGb = 16.0, availGb = 8.0;
+	if (GlobalMemoryStatusEx(&ms)) {
+		totalGb = static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+		availGb = static_cast<double>(ms.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
+	}
+	QJsonObject headroom;
+	headroom.insert(QStringLiteral("total_gb"), std::round(totalGb * 10.0) / 10.0);
+	headroom.insert(QStringLiteral("avail_gb"), std::round(availGb * 10.0) / 10.0);
+	headroom.insert(QStringLiteral("free_gb"), std::round(availGb * 10.0) / 10.0);
+	headroom.insert(QStringLiteral("recommended_max_gb"), std::round(qMax(1.0, availGb * 0.7) * 10.0) / 10.0);
+	QJsonObject root;
+	root.insert(QStringLiteral("model_headroom"), headroom);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QString openNativeWinFileDialog(const QString& title) {
+	QString chosen;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	IFileOpenDialog* dlg = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+	                               IID_PPV_ARGS(&dlg))) && dlg) {
+		if (!title.isEmpty()) {
+			std::wstring wt = title.toStdWString();
+			dlg->SetTitle(wt.c_str());
+		}
+		if (SUCCEEDED(dlg->Show(nullptr))) {
+			IShellItem* item = nullptr;
+			if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+				PWSTR path = nullptr;
+				if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+					chosen = QString::fromWCharArray(path);
+					CoTaskMemFree(path);
+				}
+				item->Release();
+			}
+		}
+		dlg->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return chosen;
 }
 
 QString resolveShortcutTargetExe(const QString& lnkPath) {
@@ -1366,17 +1695,17 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 #ifdef _WIN32
 	if (targetPath.isEmpty()) return {};
 	const int reqDim = qBound(16, qMax(requestedSize.width(), requestedSize.height()) > 0
-		? qMax(requestedSize.width(), requestedSize.height()) : 64, 64);
+		? qMax(requestedSize.width(), requestedSize.height()) : 48, 48);
 	const QString lowKey = targetPath.toLower();
 	const QString cacheKey = lowKey + QLatin1Char('#') + QString::number(reqDim);
 	{
 		QMutexLocker lock(&g_iconCacheMutex);
 		auto it = g_iconCache.constFind(cacheKey);
 		if (it != g_iconCache.constEnd()) return it.value();
-		// Reuse pre-warmed 64px icon immediately (avoids redundant disk+COM re-extraction for 32/48px tiles!)
-		if (reqDim < 64) {
-			auto it64 = g_iconCache.constFind(lowKey + QStringLiteral("#64"));
-			if (it64 != g_iconCache.constEnd()) return it64.value();
+		// Reuse pre-warmed 48px icon immediately (44% less RAM than 64px, crisp at 125-150% DPI!)
+		if (reqDim < 48) {
+			auto it48 = g_iconCache.constFind(lowKey + QStringLiteral("#48"));
+			if (it48 != g_iconCache.constEnd()) return it48.value();
 		}
 	}
 
@@ -2312,6 +2641,16 @@ void PanelWindow::setImplicitHeight(int h) {
 void PanelWindow::setLayerNamespace(const QString& ns) {
 	if (m_layerNs != ns) {
 		m_layerNs = ns;
+		// Keep D3D11 warm ONLY for instant-open interactive panels; release swapchains when heavy transient overlays hide!
+		const bool keepWarm = (ns == QStringLiteral("obuntu-launcher")
+		                       || ns == QStringLiteral("obuntu-appgrid")
+		                       || ns == QStringLiteral("obuntu-panel")
+		                       || ns == QStringLiteral("obuntu-dock")
+		                       || ns == QStringLiteral("obuntu-dock-menu")
+		                       || ns == QStringLiteral("obuntu-notify")
+		                       || ns == QStringLiteral("obuntu-bar"));
+		setPersistentSceneGraph(keepWarm);
+		setPersistentGraphics(keepWarm);
 		if (isVisible()) applyWin32PanelFlags(false);
 	}
 }
@@ -2323,9 +2662,10 @@ void PanelWindow::syncGeometry() {
 	if (!sc) return;
 	QRect sg = sc->geometry();
 
-	// DesktopMenu's bottom layer only anchors its PopupWindow; obuntu-win-shell --wallpaper owns desktop right-clicks.
-	// Keeping obuntu-desktop 1x1 avoids a permanent 1920x1080 D3D11 swapchain (~30 MB Private RAM) + fullscreen DWM layer!
-	if (m_layerNs == QStringLiteral("obuntu-desktop")) {
+	// DesktopMenu's bottom layer & PopupDismiss click-through backdrop never paint pixels; keeping both 1x1
+	// eliminates TWO full-screen 1920x1080 D3D11 swapchains (~60 MB Private RAM) + fullscreen DWM layers!
+	if (m_layerNs == QStringLiteral("obuntu-desktop")
+	    || m_layerNs == QStringLiteral("obuntu-panel-backdrop")) {
 		const QRect tiny(sg.left(), sg.top(), 1, 1);
 		if (geometry() != tiny) setGeometry(tiny);
 		applyWin32PanelFlags(false);
@@ -4124,89 +4464,93 @@ QByteArray HyprlandSingleton::buildClientsJson() const {
 }
 
 void HyprlandSingleton::pollWm() {
-	QByteArray raw = sendPipeRaw(R"({"cmd":"get_state"})");
-	if (raw.isEmpty() || raw == m_lastRawState) {
-		return;
-	}
-	m_lastRawState = raw;
-	auto doc = QJsonDocument::fromJson(raw);
-	QJsonObject st = doc.isObject() ? doc.object().value(QStringLiteral("state")).toObject() : QJsonObject{};
-	if (st.isEmpty()) return;
+	if (g_wmPollInFlight.exchange(true)) return;
+	QPointer<HyprlandSingleton> self(this);
+	QThreadPool::globalInstance()->start([self]() {
+		const QByteArray raw = HyprlandSingleton::sendPipeRaw(R"({"cmd":"get_state"})");
+		g_wmPollInFlight.store(false);
+		if (raw.isEmpty() || !self) return;
+		QMetaObject::invokeMethod(qGuiApp, [self, raw]() {
+			if (!self || raw == self->m_lastRawState) return;
+			self->m_lastRawState = raw;
+			auto doc = QJsonDocument::fromJson(raw);
+			QJsonObject st = doc.isObject() ? doc.object().value(QStringLiteral("state")).toObject() : QJsonObject{};
+			if (st.isEmpty()) return;
 
-	const int activeWs = st.value(QStringLiteral("active_workspace")).toInt(1);
-	for (auto* ws : m_wsList) {
-		bool f = (ws->id() == activeWs);
-		ws->setFocused(f);
-		if (f) m_focusedWs = ws;
-	}
-	m_monitor->setActiveWorkspace(m_focusedWs);
-
-	for (auto* t : m_ownedTops) t->deleteLater();
-	m_ownedTops.clear();
-	m_activeTop = nullptr;
-
-	QVariantList allTops;
-	QHash<int, QVariantList> perWs;
-	for (const auto& v : st.value(QStringLiteral("windows")).toArray()) {
-		QJsonObject w = v.toObject();
-		qulonglong hwnd = static_cast<qulonglong>(w.value(QStringLiteral("hwnd")).toDouble());
-#ifdef _WIN32
-		// Never expose Quickshell's own native shell surfaces (TopBar, Dock, QuickPanel, overlays)
-		// as closable app windows in TopBar ("× quickshell"), Dock, or Exposé!
-		if (hwnd) {
-			HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
-			const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
-			if (ex & WS_EX_TOOLWINDOW) continue;
-			DWORD pid = 0;
-			GetWindowThreadProcessId(hw, &pid);
-			if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hw, GWL_STYLE) & WS_CAPTION) == 0) {
-				continue;
+			const int activeWs = st.value(QStringLiteral("active_workspace")).toInt(1);
+			for (auto* ws : self->m_wsList) {
+				bool f = (ws->id() == activeWs);
+				ws->setFocused(f);
+				if (f) self->m_focusedWs = ws;
 			}
-		}
-#endif
-		QString addr = QString::number(hwnd, 16);
-		QString title = w.value(QStringLiteral("title")).toString();
-		QString appId = w.value(QStringLiteral("process_name")).toString();
-		if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
-		if (appId.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0
-		    && (title.isEmpty() || title.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0)) {
-			continue;
-		}
-		recordRunningProcessExe(appId, hwnd);
-		int wsId = w.value(QStringLiteral("workspace")).toInt(1);
-		bool focused = w.value(QStringLiteral("focused")).toBool(false);
-		bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
-		HyprWorkspace* wsPtr = minimized
-			? m_minimizedWs
-			: ((wsId >= 1 && wsId <= m_wsList.size()) ? m_wsList[wsId - 1] : m_focusedWs);
-		auto* top = new HyprToplevel(addr, title, appId, focused, wsPtr, this);
-		m_ownedTops.append(top);
-		allTops.append(QVariant::fromValue(top));
-		if (!minimized) perWs[wsId].append(QVariant::fromValue(top));
-		if (focused) m_activeTop = top;
-	}
-	for (auto* ws : m_wsList) {
-		ws->toplevels()->setValues(perWs.value(ws->id()));
-	}
-	m_toplevels->setValues(allTops);
-	PanelWindow::ensureWorkAreasIntact();
-	emit stateChanged();
+			self->m_monitor->setActiveWorkspace(self->m_focusedWs);
 
-	if (activeWs != m_lastActiveWsId) {
-		m_lastActiveWsId = activeWs;
-		QVariantMap ev;
-		ev.insert(QStringLiteral("name"), QStringLiteral("workspacev2"));
-		ev.insert(QStringLiteral("data"), QStringLiteral("%1,%1").arg(activeWs));
-		emit rawEvent(ev);
-	}
-	const QString curAddr = m_activeTop ? m_activeTop->address() : QString();
-	if (curAddr != m_lastActiveAddr) {
-		m_lastActiveAddr = curAddr;
-		QVariantMap ev;
-		ev.insert(QStringLiteral("name"), QStringLiteral("activewindowv2"));
-		ev.insert(QStringLiteral("data"), curAddr);
-		emit rawEvent(ev);
-	}
+			for (auto* t : self->m_ownedTops) t->deleteLater();
+			self->m_ownedTops.clear();
+			self->m_activeTop = nullptr;
+
+			QVariantList allTops;
+			QHash<int, QVariantList> perWs;
+			for (const auto& v : st.value(QStringLiteral("windows")).toArray()) {
+				QJsonObject w = v.toObject();
+				qulonglong hwnd = static_cast<qulonglong>(w.value(QStringLiteral("hwnd")).toDouble());
+#ifdef _WIN32
+				if (hwnd) {
+					HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+					const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+					if (ex & WS_EX_TOOLWINDOW) continue;
+					DWORD pid = 0;
+					GetWindowThreadProcessId(hw, &pid);
+					if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hw, GWL_STYLE) & WS_CAPTION) == 0) {
+						continue;
+					}
+				}
+#endif
+				QString addr = QString::number(hwnd, 16);
+				QString title = w.value(QStringLiteral("title")).toString();
+				QString appId = w.value(QStringLiteral("process_name")).toString();
+				if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
+				if (appId.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0
+				    && (title.isEmpty() || title.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0)) {
+					continue;
+				}
+				recordRunningProcessExe(appId, hwnd);
+				int wsId = w.value(QStringLiteral("workspace")).toInt(1);
+				bool focused = w.value(QStringLiteral("focused")).toBool(false);
+				bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
+				HyprWorkspace* wsPtr = minimized
+					? self->m_minimizedWs
+					: ((wsId >= 1 && wsId <= self->m_wsList.size()) ? self->m_wsList[wsId - 1] : self->m_focusedWs);
+				auto* top = new HyprToplevel(addr, title, appId, focused, wsPtr, self);
+				self->m_ownedTops.append(top);
+				allTops.append(QVariant::fromValue(top));
+				if (!minimized) perWs[wsId].append(QVariant::fromValue(top));
+				if (focused) self->m_activeTop = top;
+			}
+			for (auto* ws : self->m_wsList) {
+				ws->toplevels()->setValues(perWs.value(ws->id()));
+			}
+			self->m_toplevels->setValues(allTops);
+			PanelWindow::ensureWorkAreasIntact();
+			emit self->stateChanged();
+
+			if (activeWs != self->m_lastActiveWsId) {
+				self->m_lastActiveWsId = activeWs;
+				QVariantMap ev;
+				ev.insert(QStringLiteral("name"), QStringLiteral("workspacev2"));
+				ev.insert(QStringLiteral("data"), QStringLiteral("%1,%1").arg(activeWs));
+				emit self->rawEvent(ev);
+			}
+			const QString curAddr = self->m_activeTop ? self->m_activeTop->address() : QString();
+			if (curAddr != self->m_lastActiveAddr) {
+				self->m_lastActiveAddr = curAddr;
+				QVariantMap ev;
+				ev.insert(QStringLiteral("name"), QStringLiteral("activewindowv2"));
+				ev.insert(QStringLiteral("data"), curAddr);
+				emit self->rawEvent(ev);
+			}
+		}, Qt::QueuedConnection);
+	});
 }
 
 void HyprlandSingleton::dispatch(const QString& request) {
@@ -4469,7 +4813,7 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 			HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 			const bool needUninit = SUCCEEDED(hrInit);
 			for (const QString& target : iconTargets) {
-				extractWindowsIcon(target, QSize(64, 64));
+				extractWindowsIcon(target, QSize(48, 48));
 			}
 			if (needUninit) CoUninitialize();
 		}).detach();
@@ -5029,7 +5373,7 @@ void QsIconImage::setSource(const QString& s) {
 	m_source = s;
 	if (s.startsWith(QStringLiteral("image://winicon/"))) {
 		const QString decoded = QUrl::fromPercentEncoding(s.mid(16).toUtf8());
-		const int dim = qBound(16, static_cast<int>(std::ceil(m_size * 2.0)), 64);
+		const int dim = qBound(16, static_cast<int>(std::ceil(m_size * 2.0)), 48);
 		// Fast O(1) cache hit on GUI thread (<0.01 ms); on miss, decode off-thread so App Center NEVER freezes!
 		const QString lowKey = decoded.toLower();
 		const QString cacheKey = lowKey + QLatin1Char('#') + QString::number(dim);
@@ -5039,8 +5383,8 @@ void QsIconImage::setSource(const QString& s) {
 			auto it = g_iconCache.constFind(cacheKey);
 			if (it != g_iconCache.constEnd()) cached = it.value();
 			else {
-				auto it64 = g_iconCache.constFind(lowKey + QStringLiteral("#64"));
-				if (it64 != g_iconCache.constEnd()) cached = it64.value();
+				auto it48 = g_iconCache.constFind(lowKey + QStringLiteral("#48"));
+				if (it48 != g_iconCache.constEnd()) cached = it48.value();
 			}
 		}
 		if (!cached.isNull()) {

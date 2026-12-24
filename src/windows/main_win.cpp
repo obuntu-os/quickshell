@@ -11,6 +11,7 @@
 #include <QQmlComponent>
 #include <QQuickWindow>
 #include <QTextStream>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 
@@ -42,6 +43,9 @@ static int runIpcClient(const QString& target, const QString& fn, const QStringL
 
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
+	// Suppress Windows Error Reporting / critical-error modal dialogs so if any fault ever occurs,
+	// the process exits immediately and `obuntu-win-shell.exe --supervisor` respawns it in < 500 ms.
+	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 	// Attach to parent console when invoked from CLI (--version / --check-qml / ipc) without EVER spawning a console window in GUI mode.
 	// Preserve redirected stdout/stderr pipes or files (e.g. PowerShell capture or CI logs).
 	const bool outRedirected = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_UNKNOWN;
@@ -57,6 +61,8 @@ int main(int argc, char* argv[]) {
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
 	app.setApplicationVersion(QStringLiteral(QUICKSHELL_WIN_VERSION));
+	// Cap global worker pool to 4 threads (prevents 16+ idle pool threads on multi-core CPUs)
+	QThreadPool::globalInstance()->setMaxThreadCount(4);
 
 	const QStringList args = app.arguments().mid(1);
 	if (args.contains(QStringLiteral("--version")) || args.contains(QStringLiteral("-V"))) {
