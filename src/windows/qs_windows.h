@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QFileSystemWatcher>
+#include <QImage>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
@@ -11,6 +12,7 @@
 #include <QQmlListProperty>
 #include <QQmlParserStatus>
 #include <QQuickItem>
+#include <QQuickPaintedItem>
 #include <QQuickWindow>
 #include <QRectF>
 #include <QScreen>
@@ -21,6 +23,11 @@
 #include <QVariantMap>
 
 namespace qswin {
+
+void setActiveQmlEngine(QQmlEngine* engine);
+void performMemoryTrim();
+void scheduleIdleTrim();
+QString translateLinuxPath(const QString& rawPath);
 
 // ============================================================================
 // Common ObjectModel wrapper (`{ values: [...] }`) matching upstream Quickshell
@@ -268,18 +275,21 @@ class HyprlandFocusGrab : public QObject {
 	Q_PROPERTY(QVariantList windows READ windows WRITE setWindows NOTIFY windowsChanged)
 	Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
 public:
-	explicit HyprlandFocusGrab(QObject* parent = nullptr) : QObject(parent) {}
+	explicit HyprlandFocusGrab(QObject* parent = nullptr);
 	QVariantList windows() const { return m_windows; }
 	void setWindows(const QVariantList& w) { m_windows = w; emit windowsChanged(); }
 	bool active() const { return m_active; }
-	void setActive(bool a) { if (m_active != a) { m_active = a; emit activeChanged(); } }
+	void setActive(bool a);
 signals:
 	void windowsChanged();
 	void activeChanged();
 	void cleared();
 private:
+	void onAppStateOrFocusChanged();
+	bool isAllowedWindow(QWindow* w) const;
 	QVariantList m_windows;
 	bool m_active = false;
+	bool m_armed = false;
 };
 
 class ScreencopyView : public QQuickItem {
@@ -329,15 +339,18 @@ class PowerProfilesSingleton : public QObject {
 	Q_PROPERTY(int profile READ profile WRITE setProfile NOTIFY profileChanged)
 	Q_PROPERTY(bool hasPerformanceProfile READ hasPerformanceProfile CONSTANT)
 public:
-	explicit PowerProfilesSingleton(QObject* parent = nullptr) : QObject(parent) {}
+	explicit PowerProfilesSingleton(QObject* parent = nullptr);
 	int profile() const { return m_profile; }
-	void setProfile(int p) { if (m_profile != p) { m_profile = p; emit profileChanged(); } }
+	void setProfile(int p);
 	bool hasPerformanceProfile() const { return true; }
 signals:
 	void profileChanged();
 private:
+	void refreshFromWindows();
 	int m_profile = PowerProfile::Balanced;
 };
+
+class PanelWindow;
 
 class WlrLayershellAttached : public QObject {
 	Q_OBJECT
@@ -348,11 +361,11 @@ class WlrLayershellAttached : public QObject {
 public:
 	explicit WlrLayershellAttached(QObject* parent = nullptr) : QObject(parent) {}
 	int layer() const { return m_layer; }
-	void setLayer(int v) { if (m_layer != v) { m_layer = v; emit changed(); } }
+	void setLayer(int v);
 	int keyboardFocus() const { return m_kb; }
-	void setKeyboardFocus(int v) { if (m_kb != v) { m_kb = v; emit changed(); } }
+	void setKeyboardFocus(int v);
 	int exclusionMode() const { return m_excl; }
-	void setExclusionMode(int v) { if (m_excl != v) { m_excl = v; emit changed(); } }
+	void setExclusionMode(int v);
 	QString ns() const { return m_ns; }
 	void setNs(const QString& v) { if (m_ns != v) { m_ns = v; emit changed(); } }
 signals:
@@ -400,7 +413,7 @@ public:
 	int exclusiveZone() const { return m_exclusiveZone; }
 	void setExclusiveZone(int z);
 	int exclusionMode() const { return m_exclusionMode; }
-	void setExclusionMode(int m) { if (m_exclusionMode != m) { m_exclusionMode = m; emit layoutChanged(); } }
+	void setExclusionMode(int m);
 	bool aboveWindows() const { return m_aboveWindows; }
 	void setAboveWindows(bool v);
 	bool focusable() const { return m_focusable; }
@@ -417,6 +430,7 @@ signals:
 	void layoutChanged();
 protected:
 	void showEvent(QShowEvent* ev) override;
+	void hideEvent(QHideEvent* ev) override;
 private:
 	void applyWin32PanelFlags();
 	void registerAppBarIfNeeded(const QRect& r);
@@ -459,6 +473,7 @@ signals:
 	void layoutChanged();
 protected:
 	void showEvent(QShowEvent* ev) override;
+	void hideEvent(QHideEvent* ev) override;
 private:
 	QsScreen* m_qsScreen = nullptr;
 	int m_implicitWidth = 800;
@@ -539,6 +554,7 @@ signals:
 	void layoutChanged();
 protected:
 	void showEvent(QShowEvent* ev) override;
+	void hideEvent(QHideEvent* ev) override;
 private:
 	QsPopupAnchor* m_anchor = nullptr;
 	bool m_grabFocus = false;
@@ -624,6 +640,7 @@ private:
 	void stopProc();
 	void emitStdoutBytes(const QByteArray& bytes, bool finishStream);
 	void emitBarstatSample();
+	void finishBuiltinImmediate(const QByteArray& stdoutBytes, int exitCode = 0);
 	bool tryStartBuiltinWindowsProc();
 	QStringList m_command;
 	bool m_running = false;
@@ -637,6 +654,7 @@ private:
 	quint64 m_prevKernel = 0;
 	quint64 m_prevUser = 0;
 	bool m_hasCpuBaseline = false;
+	bool m_prevLocked = false;
 };
 
 class FileView : public QObject, public QQmlParserStatus {
@@ -654,6 +672,7 @@ public:
 	bool printErrors() const { return m_printErrors; }
 	void setPrintErrors(bool e) { m_printErrors = e; emit printErrorsChanged(); }
 	Q_INVOKABLE QString text() const { return m_text; }
+	Q_INVOKABLE void setText(const QString& content);
 	Q_INVOKABLE void reload();
 	void classBegin() override {}
 	void componentComplete() override;
@@ -666,6 +685,7 @@ signals:
 	void fileChanged();
 private:
 	void attachWatch();
+	QString resolvedPath() const;
 	QString m_path;
 	QString m_text;
 	bool m_watch = false;
@@ -721,8 +741,11 @@ class HyprWorkspace : public QObject {
 	Q_PROPERTY(bool urgent READ urgent NOTIFY changed)
 	Q_PROPERTY(ObjectModel* toplevels READ toplevels CONSTANT)
 public:
-	HyprWorkspace(int id, QObject* parent = nullptr)
-		: QObject(parent), m_id(id), m_name(QString::number(id)), m_toplevels(new ObjectModel(this)) {}
+	HyprWorkspace(int id, QObject* parent = nullptr, const QString& customName = QString())
+		: QObject(parent),
+		  m_id(id),
+		  m_name(customName.isEmpty() ? QString::number(id) : customName),
+		  m_toplevels(new ObjectModel(this)) {}
 	int id() const { return m_id; }
 	QString name() const { return m_name; }
 	bool focused() const { return m_focused; }
@@ -769,6 +792,7 @@ class HyprToplevel : public QObject {
 	Q_PROPERTY(bool activated READ activated NOTIFY changed)
 	Q_PROPERTY(HyprWorkspace* workspace READ workspace NOTIFY changed)
 	Q_PROPERTY(QVariantMap lastIpcObject READ lastIpcObject NOTIFY changed)
+	Q_PROPERTY(QObject* wayland READ wayland CONSTANT)
 public:
 	HyprToplevel(const QString& addr, const QString& title, const QString& appId,
 	             bool focused, HyprWorkspace* ws, QObject* parent = nullptr);
@@ -778,6 +802,7 @@ public:
 	bool activated() const { return m_focused; }
 	HyprWorkspace* workspace() const { return m_ws; }
 	QVariantMap lastIpcObject() const { return m_ipc; }
+	QObject* wayland() { return this; }
 	Q_INVOKABLE void activate();
 	Q_INVOKABLE void close();
 signals:
@@ -799,12 +824,14 @@ class HyprlandSingleton : public QObject {
 	Q_PROPERTY(HyprToplevel* activeToplevel READ activeToplevel NOTIFY stateChanged)
 public:
 	explicit HyprlandSingleton(QObject* parent = nullptr);
+	static HyprlandSingleton* instance();
 	ObjectModel* workspaces() const { return m_workspaces; }
 	ObjectModel* toplevels() const { return m_toplevels; }
 	ObjectModel* monitors() const { return m_monitors; }
 	HyprWorkspace* focusedWorkspace() const { return m_focusedWs; }
 	HyprMonitor* focusedMonitor() const { return m_monitor; }
 	HyprToplevel* activeToplevel() const { return m_activeTop; }
+	QByteArray buildClientsJson() const;
 	Q_INVOKABLE void dispatch(const QString& request);
 	Q_INVOKABLE void refreshWorkspaces();
 	Q_INVOKABLE void refreshToplevels();
@@ -819,11 +846,14 @@ private:
 	ObjectModel* m_toplevels = nullptr;
 	ObjectModel* m_monitors = nullptr;
 	QList<HyprWorkspace*> m_wsList;
+	HyprWorkspace* m_minimizedWs = nullptr;
 	QList<HyprToplevel*> m_ownedTops;
 	HyprWorkspace* m_focusedWs = nullptr;
 	HyprMonitor* m_monitor = nullptr;
 	HyprToplevel* m_activeTop = nullptr;
 	QByteArray m_lastRawState;
+	QString m_lastActiveAddr;
+	int m_lastActiveWsId = 1;
 	QTimer m_poll;
 };
 
@@ -841,17 +871,51 @@ private:
 	HyprlandSingleton* m_hypr = nullptr;
 };
 
+class DesktopEntry : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(QString id READ id CONSTANT)
+	Q_PROPERTY(QString name READ name CONSTANT)
+	Q_PROPERTY(QString genericName READ genericName CONSTANT)
+	Q_PROPERTY(QString comment READ comment CONSTANT)
+	Q_PROPERTY(QString icon READ icon CONSTANT)
+	Q_PROPERTY(QString startupClass READ startupClass CONSTANT)
+	Q_PROPERTY(QStringList categories READ categories CONSTANT)
+	Q_PROPERTY(QStringList command READ command CONSTANT)
+	Q_PROPERTY(bool noDisplay READ noDisplay CONSTANT)
+	Q_PROPERTY(QVariantList actions READ actions CONSTANT)
+public:
+	DesktopEntry(const QString& id, const QString& name, const QString& launchTarget,
+	             const QStringList& categories, const QString& startupClass,
+	             const QString& comment = QString(), const QString& icon = QString(),
+	             QObject* parent = nullptr);
+	QString id() const { return m_id; }
+	QString name() const { return m_name; }
+	QString genericName() const { return m_comment; }
+	QString comment() const { return m_comment; }
+	QString icon() const { return m_icon; }
+	QString startupClass() const { return m_startupClass; }
+	QStringList categories() const { return m_categories; }
+	QStringList command() const { return m_command; }
+	bool noDisplay() const { return false; }
+	QVariantList actions() const { return {}; }
+	Q_INVOKABLE void execute() const;
+private:
+	QString m_id, m_name, m_target, m_comment, m_icon, m_startupClass;
+	QStringList m_categories, m_command;
+};
+
 class DesktopEntriesSingleton : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(ObjectModel* applications READ applications CONSTANT)
 public:
-	explicit DesktopEntriesSingleton(QObject* parent = nullptr)
-		: QObject(parent), m_apps(new ObjectModel(this)) {}
+	explicit DesktopEntriesSingleton(QObject* parent = nullptr);
 	ObjectModel* applications() const { return m_apps; }
-	Q_INVOKABLE QVariant byId(const QString&) const { return QVariant(); }
-	Q_INVOKABLE QVariant heuristicLookup(const QString&) const { return QVariant(); }
+	Q_INVOKABLE QVariant byId(const QString& id) const;
+	Q_INVOKABLE QVariant heuristicLookup(const QString& query) const;
 private:
+	void scanWindowsApps();
 	ObjectModel* m_apps = nullptr;
+	QList<DesktopEntry*> m_entries;
 };
 
 class UPowerDevice : public QObject {
@@ -859,12 +923,18 @@ class UPowerDevice : public QObject {
 	Q_PROPERTY(qreal percentage READ percentage NOTIFY changed)
 	Q_PROPERTY(int state READ state NOTIFY changed)
 	Q_PROPERTY(bool isPresent READ isPresent NOTIFY changed)
+	Q_PROPERTY(bool isLaptopBattery READ isLaptopBattery NOTIFY changed)
+	Q_PROPERTY(qint64 timeToFull READ timeToFull NOTIFY changed)
+	Q_PROPERTY(qint64 timeToEmpty READ timeToEmpty NOTIFY changed)
 	Q_PROPERTY(bool ready READ ready CONSTANT)
 public:
 	explicit UPowerDevice(QObject* parent = nullptr);
 	qreal percentage() const { return m_pct; }
 	int state() const { return m_state; }
 	bool isPresent() const { return m_present; }
+	bool isLaptopBattery() const { return m_present; }
+	qint64 timeToFull() const { return m_timeToFull; }
+	qint64 timeToEmpty() const { return m_timeToEmpty; }
 	bool ready() const { return true; }
 	void refresh();
 signals:
@@ -873,6 +943,8 @@ private:
 	qreal m_pct = 1.0;
 	int m_state = 4; // FullyCharged
 	bool m_present = false;
+	qint64 m_timeToFull = 0;
+	qint64 m_timeToEmpty = 0;
 };
 
 class UPowerSingleton : public QObject {
@@ -886,20 +958,73 @@ private:
 	QTimer m_timer;
 };
 
+class PwNodeAudio : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(qreal volume READ volume WRITE setVolume NOTIFY changed)
+	Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY changed)
+public:
+	PwNodeAudio(const QString& deviceId, bool isSink, QObject* parent = nullptr);
+	qreal volume() const { return m_volume; }
+	void setVolume(qreal v);
+	bool muted() const { return m_muted; }
+	void setMuted(bool m);
+	void updateFromSystem(qreal v, bool m);
+signals:
+	void changed();
+private:
+	QString m_deviceId;
+	bool m_isSink = true;
+	qreal m_volume = 0.5;
+	bool m_muted = false;
+};
+
+class PwNode : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(QString name READ name CONSTANT)
+	Q_PROPERTY(QString description READ description CONSTANT)
+	Q_PROPERTY(QString nickname READ nickname CONSTANT)
+	Q_PROPERTY(bool isSink READ isSink CONSTANT)
+	Q_PROPERTY(bool isStream READ isStream CONSTANT)
+	Q_PROPERTY(PwNodeAudio* audio READ audio CONSTANT)
+public:
+	PwNode(const QString& deviceId, const QString& friendlyName, bool isSink, QObject* parent = nullptr);
+	QString name() const { return m_deviceId; }
+	QString description() const { return m_friendly; }
+	QString nickname() const { return m_friendly; }
+	bool isSink() const { return m_isSink; }
+	bool isStream() const { return false; }
+	PwNodeAudio* audio() const { return m_audio; }
+private:
+	QString m_deviceId;
+	QString m_friendly;
+	bool m_isSink = true;
+	PwNodeAudio* m_audio = nullptr;
+};
+
 class PipewireSingleton : public QObject {
 	Q_OBJECT
-	Q_PROPERTY(QVariant defaultAudioSink READ nullObj CONSTANT)
-	Q_PROPERTY(QVariant defaultAudioSource READ nullObj CONSTANT)
-	Q_PROPERTY(QVariant preferredDefaultAudioSink READ nullObj CONSTANT)
-	Q_PROPERTY(QVariant preferredDefaultAudioSource READ nullObj CONSTANT)
+	Q_PROPERTY(PwNode* defaultAudioSink READ defaultAudioSink NOTIFY defaultAudioSinkChanged)
+	Q_PROPERTY(PwNode* defaultAudioSource READ defaultAudioSource NOTIFY defaultAudioSourceChanged)
+	Q_PROPERTY(PwNode* preferredDefaultAudioSink READ defaultAudioSink WRITE setPreferredDefaultAudioSink NOTIFY defaultAudioSinkChanged)
+	Q_PROPERTY(PwNode* preferredDefaultAudioSource READ defaultAudioSource WRITE setPreferredDefaultAudioSource NOTIFY defaultAudioSourceChanged)
 	Q_PROPERTY(ObjectModel* nodes READ nodes CONSTANT)
 public:
-	explicit PipewireSingleton(QObject* parent = nullptr)
-		: QObject(parent), m_nodes(new ObjectModel(this)) {}
-	QVariant nullObj() const { return QVariant(); }
+	explicit PipewireSingleton(QObject* parent = nullptr);
+	PwNode* defaultAudioSink() const { return m_defaultSink; }
+	PwNode* defaultAudioSource() const { return m_defaultSource; }
+	void setPreferredDefaultAudioSink(PwNode* node);
+	void setPreferredDefaultAudioSource(PwNode* node);
 	ObjectModel* nodes() const { return m_nodes; }
+	void refresh();
+signals:
+	void defaultAudioSinkChanged();
+	void defaultAudioSourceChanged();
 private:
 	ObjectModel* m_nodes = nullptr;
+	QList<PwNode*> m_owned;
+	PwNode* m_defaultSink = nullptr;
+	PwNode* m_defaultSource = nullptr;
+	QTimer m_refreshTimer;
 };
 
 class PwObjectTracker : public QObject {
@@ -915,12 +1040,71 @@ private:
 	QVariantList m_objs;
 };
 
+class BluetoothDevice : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(QString name READ name CONSTANT)
+	Q_PROPERTY(QString address READ address CONSTANT)
+	Q_PROPERTY(bool paired READ paired NOTIFY changed)
+	Q_PROPERTY(bool connected READ connected NOTIFY changed)
+	Q_PROPERTY(bool trusted READ trusted WRITE setTrusted NOTIFY changed)
+	Q_PROPERTY(bool batteryAvailable READ batteryAvailable CONSTANT)
+	Q_PROPERTY(qreal battery READ battery CONSTANT)
+public:
+	BluetoothDevice(const QString& name, const QString& addr, bool paired, bool connected, QObject* parent = nullptr)
+		: QObject(parent), m_name(name), m_addr(addr), m_paired(paired), m_connected(connected) {}
+	QString name() const { return m_name; }
+	QString address() const { return m_addr; }
+	bool paired() const { return m_paired; }
+	bool connected() const { return m_connected; }
+	bool trusted() const { return m_trusted; }
+	void setTrusted(bool t) { m_trusted = t; emit changed(); }
+	bool batteryAvailable() const { return false; }
+	qreal battery() const { return 1.0; }
+	Q_INVOKABLE void connect();
+	Q_INVOKABLE void disconnect();
+	Q_INVOKABLE void pair();
+signals:
+	void changed();
+private:
+	QString m_name, m_addr;
+	bool m_paired = false, m_connected = false, m_trusted = false;
+};
+
+class BluetoothAdapter : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY changed)
+	Q_PROPERTY(bool discovering READ discovering WRITE setDiscovering NOTIFY changed)
+	Q_PROPERTY(ObjectModel* devices READ devices CONSTANT)
+public:
+	explicit BluetoothAdapter(QObject* parent = nullptr);
+	bool enabled() const { return m_enabled; }
+	void setEnabled(bool on);
+	bool discovering() const { return m_discovering; }
+	void setDiscovering(bool on);
+	ObjectModel* devices() const { return m_devices; }
+	void refresh();
+	bool hasRadio() const { return m_hasRadio; }
+signals:
+	void changed();
+private:
+	bool m_hasRadio = false;
+	bool m_enabled = false;
+	bool m_discovering = false;
+	ObjectModel* m_devices = nullptr;
+	QList<BluetoothDevice*> m_owned;
+};
+
 class BluetoothSingleton : public QObject {
 	Q_OBJECT
-	Q_PROPERTY(QVariant defaultAdapter READ defaultAdapter CONSTANT)
+	Q_PROPERTY(BluetoothAdapter* defaultAdapter READ defaultAdapter NOTIFY changed)
 public:
-	explicit BluetoothSingleton(QObject* parent = nullptr) : QObject(parent) {}
-	QVariant defaultAdapter() const { return QVariant(); }
+	explicit BluetoothSingleton(QObject* parent = nullptr);
+	BluetoothAdapter* defaultAdapter() const;
+signals:
+	void changed();
+private:
+	mutable BluetoothAdapter* m_adapter = nullptr;
+	mutable bool m_probed = false;
 };
 
 class PolkitAgent : public QObject {
@@ -931,26 +1115,28 @@ public:
 	bool active() const { return false; }
 };
 
-class QsIconImage : public QQuickItem {
+class QsIconImage : public QQuickPaintedItem {
 	Q_OBJECT
 	Q_PROPERTY(QString source READ source WRITE setSource NOTIFY changed)
 	Q_PROPERTY(qreal implicitSize READ implicitSize WRITE setImplicitSize NOTIFY changed)
 	Q_PROPERTY(bool mipmap READ mipmap WRITE setMipmap NOTIFY changed)
 	Q_PROPERTY(bool asynchronous READ asynchronous WRITE setAsynchronous NOTIFY changed)
 public:
-	explicit QsIconImage(QQuickItem* parent = nullptr) : QQuickItem(parent) {}
+	explicit QsIconImage(QQuickItem* parent = nullptr);
 	QString source() const { return m_source; }
-	void setSource(const QString& s) { m_source = s; emit changed(); }
+	void setSource(const QString& s);
 	qreal implicitSize() const { return m_size; }
-	void setImplicitSize(qreal s) { m_size = s; setImplicitWidth(s); setImplicitHeight(s); emit changed(); }
+	void setImplicitSize(qreal s) { m_size = s; setImplicitWidth(s); setImplicitHeight(s); emit changed(); update(); }
 	bool mipmap() const { return m_mipmap; }
 	void setMipmap(bool m) { m_mipmap = m; emit changed(); }
 	bool asynchronous() const { return m_async; }
 	void setAsynchronous(bool a) { m_async = a; emit changed(); }
+	void paint(QPainter* painter) override;
 signals:
 	void changed();
 private:
 	QString m_source;
+	QImage m_img;
 	qreal m_size = 16;
 	bool m_mipmap = true;
 	bool m_async = true;

@@ -9,6 +9,7 @@
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
+#include <QQuickWindow>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
@@ -49,6 +50,14 @@ int main(int argc, char* argv[]) {
 		FILE* f = nullptr;
 		if (!outRedirected) freopen_s(&f, "CONOUT$", "w", stdout);
 		if (!errRedirected) freopen_s(&f, "CONOUT$", "w", stderr);
+	}
+	// Single shared D3D11/GUI render loop eliminates per-window render threads & cuts idle PrivateMem/thread count dramatically.
+	if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
+		qputenv("QSG_RENDER_LOOP", "basic");
+	}
+	// Release unused QML/V4 heap blocks aggressively when idle.
+	if (!qEnvironmentVariableIsSet("QV4_GC_MAX_STACK_SIZE")) {
+		qputenv("QV4_GC_MAX_STACK_SIZE", "2097152");
 	}
 #endif
 	QGuiApplication app(argc, argv);
@@ -130,6 +139,13 @@ int main(int argc, char* argv[]) {
 		QTextStream(stderr) << "quickshell: failed to load " << targetUrl.toString() << "\n";
 		return 1;
 	}
+
+	// Post-startup + periodic idle memory trim (zero visual impact, drops WorkingSet & V4 heap sharply)
+	qswin::setActiveQmlEngine(&engine);
+	QTimer::singleShot(3500, &engine, []() { qswin::performMemoryTrim(); });
+	auto* idleGc = new QTimer(&engine);
+	QObject::connect(idleGc, &QTimer::timeout, &engine, []() { qswin::performMemoryTrim(); });
+	idleGc->start(180000);
 
 	return app.exec();
 }
