@@ -1129,6 +1129,8 @@ public:
 	void setTrusted(bool t) { m_trusted = t; emit changed(); }
 	bool batteryAvailable() const { return false; }
 	qreal battery() const { return 1.0; }
+	void setPaired(bool p) { if (m_paired != p) { m_paired = p; emit changed(); } }
+	void setConnected(bool c) { if (m_connected != c) { m_connected = c; emit changed(); } }
 	Q_INVOKABLE void connect();
 	Q_INVOKABLE void disconnect();
 	Q_INVOKABLE void pair();
@@ -1152,6 +1154,7 @@ public:
 	void setDiscovering(bool on);
 	ObjectModel* devices() const { return m_devices; }
 	void refresh();
+	void applyDeviceSnapshot(bool hasRadio, bool enabled, const QVariantList& rawList);
 	bool hasRadio() const { return m_hasRadio; }
 signals:
 	void changed();
@@ -1179,14 +1182,17 @@ private:
 class PolkitAgent : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(bool active READ active CONSTANT)
+	Q_PROPERTY(bool isActive READ isActive NOTIFY isActiveChanged)
 	Q_PROPERTY(bool isRegistered READ isRegistered NOTIFY isRegisteredChanged)
 	Q_PROPERTY(QObject* flow READ flow NOTIFY flowChanged)
 public:
 	explicit PolkitAgent(QObject* parent = nullptr) : QObject(parent) {}
 	bool active() const { return false; }
+	bool isActive() const { return false; }
 	bool isRegistered() const { return true; }
 	QObject* flow() const { return nullptr; }
 signals:
+	void isActiveChanged();
 	void isRegisteredChanged();
 	void flowChanged();
 };

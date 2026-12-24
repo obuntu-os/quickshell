@@ -958,9 +958,18 @@ QByteArray buildWindowsPerfSnapshotJson() {
 		usedMb = static_cast<qint64>((ms.ullTotalPhys - ms.ullAvailPhys) / (1024ULL * 1024ULL));
 	}
 
+	static QHash<DWORD, quint64> s_prevProcTimes;
+	static quint64 s_prevWallMs = 0;
+	const quint64 nowWallMs = GetTickCount64();
+	const double elapsedTicks = (s_prevWallMs > 0 && nowWallMs > s_prevWallMs)
+		? static_cast<double>(nowWallMs - s_prevWallMs) * 10000.0 * static_cast<double>(cpus)
+		: 0.0;
+	QHash<DWORD, quint64> nextProcTimes;
+
 	struct AppAgg {
 		QString name;
 		qint64 rssKb = 0;
+		double cpuPct = 0.0;
 		int count = 0;
 		QJsonArray pids;
 		bool mine = true;
@@ -978,6 +987,18 @@ QByteArray buildWindowsPerfSnapshotJson() {
 				PROCESS_MEMORY_COUNTERS pmc{};
 				pmc.cb = sizeof(pmc);
 				if (GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) {
+					double pCpu = 0.0;
+					FILETIME ftCreate{}, ftExit{}, ftK{}, ftU{};
+					if (GetProcessTimes(hp, &ftCreate, &ftExit, &ftK, &ftU)) {
+						const quint64 curTicks = fileTimeToU64(ftK) + fileTimeToU64(ftU);
+						nextProcTimes.insert(pe.th32ProcessID, curTicks);
+						if (elapsedTicks > 0.0 && s_prevProcTimes.contains(pe.th32ProcessID)) {
+							const quint64 prevT = s_prevProcTimes.value(pe.th32ProcessID);
+							if (curTicks >= prevT) {
+								pCpu = qBound(0.0, (static_cast<double>(curTicks - prevT) * 100.0) / elapsedTicks, 100.0);
+							}
+						}
+					}
 					QString name = QString::fromWCharArray(pe.szExeFile);
 					if (name.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) name.chop(4);
 					const QString low = name.toLower();
@@ -991,6 +1012,7 @@ QByteArray buildWindowsPerfSnapshotJson() {
 						entry.mine = !sysProc;
 					}
 					entry.rssKb += static_cast<qint64>(pmc.WorkingSetSize / 1024ULL);
+					entry.cpuPct += pCpu;
 					entry.count += 1;
 					entry.pids.append(static_cast<qint64>(pe.th32ProcessID));
 				}
@@ -999,6 +1021,8 @@ QByteArray buildWindowsPerfSnapshotJson() {
 		}
 		CloseHandle(snap);
 	}
+	s_prevProcTimes = std::move(nextProcTimes);
+	s_prevWallMs = nowWallMs;
 
 	QList<AppAgg> sorted = agg.values();
 	std::sort(sorted.begin(), sorted.end(), [](const AppAgg& a, const AppAgg& b) {
@@ -1010,13 +1034,29 @@ QByteArray buildWindowsPerfSnapshotJson() {
 		const auto& a = sorted[i];
 		QJsonObject o;
 		o.insert(QStringLiteral("name"), a.name);
-		o.insert(QStringLiteral("cpu"), 0.0);
+		o.insert(QStringLiteral("cpu"), std::round(a.cpuPct * 10.0) / 10.0);
 		o.insert(QStringLiteral("rss_mb"), static_cast<int>(a.rssKb / 1024));
 		o.insert(QStringLiteral("count"), a.count);
 		o.insert(QStringLiteral("pids"), a.pids);
 		o.insert(QStringLiteral("procs"), QJsonArray{});
 		o.insert(QStringLiteral("mine"), a.mine);
 		appsArr.append(o);
+	}
+
+	QJsonArray gpusArr;
+	QSet<QString> seenGpus;
+	for (DWORD gi = 0; gi < 8; ++gi) {
+		DISPLAY_DEVICEW dd{};
+		dd.cb = sizeof(dd);
+		if (!EnumDisplayDevicesW(nullptr, gi, &dd, 0)) break;
+		const QString gname = QString::fromWCharArray(dd.DeviceString).trimmed();
+		if (!gname.isEmpty() && !seenGpus.contains(gname)) {
+			seenGpus.insert(gname);
+			QJsonObject go;
+			go.insert(QStringLiteral("name"), gname);
+			go.insert(QStringLiteral("busy"), 0);
+			gpusArr.append(go);
+		}
 	}
 
 	QJsonObject memObj;
@@ -1031,7 +1071,7 @@ QByteArray buildWindowsPerfSnapshotJson() {
 	root.insert(QStringLiteral("cpus"), cpus);
 	root.insert(QStringLiteral("uptime_s"), uptimeS);
 	root.insert(QStringLiteral("mem"), memObj);
-	root.insert(QStringLiteral("gpus"), QJsonArray{});
+	root.insert(QStringLiteral("gpus"), gpusArr);
 	root.insert(QStringLiteral("apps"), appsArr);
 	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
 }
@@ -1129,6 +1169,99 @@ using FnBthFindRadioClose = BOOL(WINAPI*)(HANDLE);
 using FnBthFindFirstDevice = HANDLE(WINAPI*)(const WinBthDeviceSearchParams*, WinBthDeviceInfo*);
 using FnBthFindNextDevice = BOOL(WINAPI*)(HANDLE, WinBthDeviceInfo*);
 using FnBthFindDeviceClose = BOOL(WINAPI*)(HANDLE);
+using FnBthIsConnectable = BOOL(WINAPI*)(HANDLE);
+using FnBthEnableIncoming = BOOL(WINAPI*)(HANDLE, BOOL);
+using FnBthEnableDiscovery = BOOL(WINAPI*)(HANDLE, BOOL);
+using FnBthAuthenticateDeviceEx = DWORD(WINAPI*)(HWND, HANDLE, WinBthDeviceInfo*, void*, DWORD);
+using FnBthSetServiceState = DWORD(WINAPI*)(HANDLE, const WinBthDeviceInfo*, const GUID*, DWORD);
+
+// Standard Bluetooth Service Class GUIDs (A2DP AudioSink, Handsfree, HID)
+static const GUID kBthAudioSinkUuid = { 0x0000110B, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
+static const GUID kBthHandsfreeUuid = { 0x0000111E, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
+static const GUID kBthHidUuid       = { 0x00001124, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
+
+// Undocumented-but-standard Windows Core Audio IPolicyConfig COM interface for switching default output/input endpoints
+static const GUID kClsidPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+static const GUID kIidPolicyConfig         = { 0xf8679f50, 0x850a, 0x41cf, { 0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8 } };
+
+struct IPolicyConfigRaw : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, void**) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, void**) = 0;
+	virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, void*, void*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, void*, void*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, void*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+bool setWindowsDefaultAudioEndpoint(const QString& deviceId) {
+	if (deviceId.isEmpty()) return false;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	bool ok = false;
+	IPolicyConfigRaw* pPolicy = nullptr;
+	if (SUCCEEDED(CoCreateInstance(kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+	                               kIidPolicyConfig, reinterpret_cast<void**>(&pPolicy))) && pPolicy) {
+		std::wstring wid = deviceId.toStdWString();
+		HRESULT h1 = pPolicy->SetDefaultEndpoint(wid.c_str(), eConsole);
+		pPolicy->SetDefaultEndpoint(wid.c_str(), eMultimedia);
+		pPolicy->SetDefaultEndpoint(wid.c_str(), eCommunications);
+		ok = SUCCEEDED(h1);
+		pPolicy->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return ok;
+}
+
+static const GUID kPowerSaverGuid       = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+static const GUID kPowerBalancedGuid    = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+static const GUID kPowerPerformanceGuid = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
+
+QString evalObuntuStateToken(const QString& cmd) {
+	const QString low = cmd.toLower();
+	if (low.contains(QStringLiteral("wlsunset")) || low.contains(QStringLiteral("nightlight")) || low.contains(QStringLiteral("night"))) {
+		QFile f(obuntuRootDir() + QStringLiteral("\\current\\nightlight.json"));
+		if (f.open(QIODevice::ReadOnly)) {
+			if (QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("enabled")).toBool(false))
+				return QStringLiteral("on");
+		}
+		return QStringLiteral("off");
+	}
+	if (low.contains(QStringLiteral("dnd")) || low.contains(QStringLiteral("presentation"))) {
+		QFile f(obuntuRootDir() + QStringLiteral("\\state\\notify.json"));
+		if (f.open(QIODevice::ReadOnly)) {
+			if (QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("dnd")).toBool(false))
+				return QStringLiteral("on");
+		}
+		return QStringLiteral("off");
+	}
+	if (low.contains(QStringLiteral("awake"))) {
+		return QFileInfo::exists(obuntuRootDir() + QStringLiteral("\\state\\awake.active"))
+			? QStringLiteral("on") : QStringLiteral("off");
+	}
+	if (low.contains(QStringLiteral("dock"))) {
+		QFile f(qEnvironmentVariable("USERPROFILE") + QStringLiteral("\\.config\\obuntu\\dock-hidden"));
+		if (f.open(QIODevice::ReadOnly) && f.readAll().trimmed() == "1") return QStringLiteral("off");
+		return QStringLiteral("on");
+	}
+	if (low.contains(QStringLiteral("layout"))) {
+		return QStringLiteral("tiling");
+	}
+	if (low.contains(QStringLiteral("theme"))) {
+		QFile f(obuntuRootDir() + QStringLiteral("\\current\\theme.json"));
+		if (f.open(QIODevice::ReadOnly)) {
+			const QString mode = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("mode")).toString();
+			if (!mode.isEmpty()) return mode;
+		}
+		return QStringLiteral("dark");
+	}
+	return QStringLiteral("?");
+}
 #endif
 
 } // namespace
@@ -1989,20 +2122,16 @@ PowerProfilesSingleton::PowerProfilesSingleton(QObject* parent) : QObject(parent
 
 void PowerProfilesSingleton::refreshFromWindows() {
 #ifdef _WIN32
-	QProcess p;
-	p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) {
-		ca->flags |= CREATE_NO_WINDOW;
-	});
-	p.start(QStringLiteral("powercfg.exe"), { QStringLiteral("/getactivescheme") });
-	if (p.waitForFinished(800)) {
-		const QString out = QString::fromUtf8(p.readAllStandardOutput()).toLower();
-		if (out.contains(QStringLiteral("a1841308")) || out.contains(QStringLiteral("saver"))) {
+	GUID* activeGuid = nullptr;
+	if (PowerGetActiveScheme(nullptr, &activeGuid) == ERROR_SUCCESS && activeGuid) {
+		if (activeGuid->Data1 == kPowerSaverGuid.Data1) {
 			m_profile = PowerProfile::PowerSaver;
-		} else if (out.contains(QStringLiteral("8c5e7fda")) || out.contains(QStringLiteral("high performance")) || out.contains(QStringLiteral("ultimate"))) {
+		} else if (activeGuid->Data1 == kPowerPerformanceGuid.Data1 || activeGuid->Data1 == 0xe9a42b02) {
 			m_profile = PowerProfile::Performance;
 		} else {
 			m_profile = PowerProfile::Balanced;
 		}
+		LocalFree(activeGuid);
 	}
 #endif
 }
@@ -2012,10 +2141,10 @@ void PowerProfilesSingleton::setProfile(int p) {
 	m_profile = p;
 	emit profileChanged();
 #ifdef _WIN32
-	QString guid = QStringLiteral("381b4222-f694-41f0-9685-ff5bb260df2e"); // Balanced
-	if (p == PowerProfile::PowerSaver) guid = QStringLiteral("a1841308-3541-4fab-bc81-f71556f20b4a");
-	else if (p == PowerProfile::Performance) guid = QStringLiteral("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
-	startDetachedNoWindow(QStringLiteral("powercfg.exe"), { QStringLiteral("/setactive"), guid });
+	const GUID* target = &kPowerBalancedGuid;
+	if (p == PowerProfile::PowerSaver) target = &kPowerSaverGuid;
+	else if (p == PowerProfile::Performance) target = &kPowerPerformanceGuid;
+	PowerSetActiveScheme(nullptr, target);
 #endif
 }
 
@@ -3091,7 +3220,19 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 	}
 	if (first == QStringLiteral("sh") && m_command.size() >= 3 && m_command[1] == QStringLiteral("-c")
 	    && m_command[2].contains(QStringLiteral("timeout 2 sh -c"))) {
-		finishBuiltinImmediate(QByteArray());
+		QByteArray out;
+		const bool isStates = m_command[2].contains(QStringLiteral("v:-?")) || m_command[2].contains(QStringLiteral("head -n1"));
+		// Commands follow the "_" arg0 placeholder at index 3
+		for (int i = 4; i < m_command.size(); ++i) {
+			if (isStates) {
+				out.append(evalObuntuStateToken(m_command[i]).toUtf8());
+				out.append('\n');
+			} else {
+				// checkConditions: return "1" (available) for native Obuntu items
+				out.append("1\n");
+			}
+		}
+		finishBuiltinImmediate(out);
 		return true;
 	}
 
@@ -4447,34 +4588,116 @@ void PipewireSingleton::refresh() {
 
 void PipewireSingleton::setPreferredDefaultAudioSink(PwNode* node) {
 	if (!node || !node->isSink()) return;
+#ifdef _WIN32
+	setWindowsDefaultAudioEndpoint(node->name());
+#endif
 	m_defaultSink = node;
 	emit defaultAudioSinkChanged();
 }
 
 void PipewireSingleton::setPreferredDefaultAudioSource(PwNode* node) {
 	if (!node || node->isSink()) return;
+#ifdef _WIN32
+	setWindowsDefaultAudioEndpoint(node->name());
+#endif
 	m_defaultSource = node;
 	emit defaultAudioSourceChanged();
 }
 
 // ============================================================================
-// BluetoothSingleton (Lazy Win32 bthprops.cpl Enumeration)
+// BluetoothSingleton (Real Native Win32 bthprops.cpl Control, Inquiry & Pairing)
 // ============================================================================
+static void setBluetoothDeviceServiceStateAsync(QPointer<BluetoothDevice> dev, quint64 addr, bool enable) {
+#ifdef _WIN32
+	std::thread([dev, addr, enable]() {
+		HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+		bool ok = false;
+		if (mod) {
+			auto fnFirstRadio = reinterpret_cast<FnBthFindFirstRadio>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
+			auto fnCloseRadio = reinterpret_cast<FnBthFindRadioClose>(GetProcAddress(mod, "BluetoothFindRadioClose"));
+			auto fnSetSvc = reinterpret_cast<FnBthSetServiceState>(GetProcAddress(mod, "BluetoothSetServiceState"));
+			if (fnFirstRadio && fnCloseRadio && fnSetSvc) {
+				WinBthFindRadioParams rp{ sizeof(rp) };
+				HANDLE hRadio = nullptr;
+				HANDLE hFind = fnFirstRadio(&rp, &hRadio);
+				if (hFind) {
+					WinBthDeviceInfo di{};
+					di.dwSize = sizeof(di);
+					di.Address.ullLong = addr;
+					const DWORD flags = enable ? 0x01 /* BLUETOOTH_SERVICE_ENABLE */ : 0x00 /* BLUETOOTH_SERVICE_DISABLE */;
+					const GUID* svcs[] = { &kBthAudioSinkUuid, &kBthHandsfreeUuid, &kBthHidUuid };
+					for (const GUID* g : svcs) {
+						if (fnSetSvc(hRadio, &di, g, flags) == ERROR_SUCCESS) ok = true;
+					}
+					if (hRadio) CloseHandle(hRadio);
+					fnCloseRadio(hFind);
+				}
+			}
+			FreeLibrary(mod);
+		}
+		QMetaObject::invokeMethod(qGuiApp, [dev, enable, ok]() {
+			if (dev && ok) dev->setConnected(enable);
+		}, Qt::QueuedConnection);
+	}).detach();
+#else
+	Q_UNUSED(dev); Q_UNUSED(addr); Q_UNUSED(enable);
+#endif
+}
+
 void BluetoothDevice::connect() {
 #ifdef _WIN32
-	ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+	bool ok = false;
+	const quint64 addr = m_addr.toULongLong(&ok, 16);
+	if (ok && addr) {
+		setBluetoothDeviceServiceStateAsync(QPointer<BluetoothDevice>(this), addr, true);
+	}
 #endif
 }
 
 void BluetoothDevice::disconnect() {
 #ifdef _WIN32
-	ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+	bool ok = false;
+	const quint64 addr = m_addr.toULongLong(&ok, 16);
+	if (ok && addr) {
+		setBluetoothDeviceServiceStateAsync(QPointer<BluetoothDevice>(this), addr, false);
+	}
 #endif
 }
 
 void BluetoothDevice::pair() {
 #ifdef _WIN32
-	ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+	bool ok = false;
+	const quint64 addr = m_addr.toULongLong(&ok, 16);
+	if (!ok || !addr) return;
+	QPointer<BluetoothDevice> self(this);
+	std::thread([self, addr]() {
+		HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+		bool pairedOk = false;
+		if (mod) {
+			auto fnFirstRadio = reinterpret_cast<FnBthFindFirstRadio>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
+			auto fnCloseRadio = reinterpret_cast<FnBthFindRadioClose>(GetProcAddress(mod, "BluetoothFindRadioClose"));
+			auto fnAuth = reinterpret_cast<FnBthAuthenticateDeviceEx>(GetProcAddress(mod, "BluetoothAuthenticateDeviceEx"));
+			if (fnFirstRadio && fnCloseRadio && fnAuth) {
+				WinBthFindRadioParams rp{ sizeof(rp) };
+				HANDLE hRadio = nullptr;
+				HANDLE hFind = fnFirstRadio(&rp, &hRadio);
+				if (hFind) {
+					WinBthDeviceInfo di{};
+					di.dwSize = sizeof(di);
+					di.Address.ullLong = addr;
+					// MITMProtectionNotRequired (0) triggers native Windows SSP pairing dialog cleanly
+					DWORD rc = fnAuth(nullptr, hRadio, &di, nullptr, 0);
+					pairedOk = (rc == ERROR_SUCCESS || rc == ERROR_NO_MORE_ITEMS);
+					if (hRadio) CloseHandle(hRadio);
+					fnCloseRadio(hFind);
+				}
+			}
+			FreeLibrary(mod);
+		}
+		QMetaObject::invokeMethod(qGuiApp, [self, pairedOk]() {
+			if (self && pairedOk) self->setPaired(true);
+		}, Qt::QueuedConnection);
+	}).detach();
 #endif
 }
 
@@ -4487,19 +4710,120 @@ void BluetoothAdapter::setEnabled(bool on) {
 	m_enabled = on;
 	emit changed();
 #ifdef _WIN32
-	ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+	std::thread([on]() {
+		HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+		if (mod) {
+			auto fnFirstRadio = reinterpret_cast<FnBthFindFirstRadio>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
+			auto fnCloseRadio = reinterpret_cast<FnBthFindRadioClose>(GetProcAddress(mod, "BluetoothFindRadioClose"));
+			auto fnEnInc = reinterpret_cast<FnBthEnableIncoming>(GetProcAddress(mod, "BluetoothEnableIncomingConnections"));
+			auto fnEnDisc = reinterpret_cast<FnBthEnableDiscovery>(GetProcAddress(mod, "BluetoothEnableDiscovery"));
+			if (fnFirstRadio && fnCloseRadio) {
+				WinBthFindRadioParams rp{ sizeof(rp) };
+				HANDLE hRadio = nullptr;
+				HANDLE hFind = fnFirstRadio(&rp, &hRadio);
+				if (hFind) {
+					if (fnEnDisc) fnEnDisc(hRadio, on ? TRUE : FALSE);
+					if (fnEnInc) fnEnInc(hRadio, on ? TRUE : FALSE);
+					if (hRadio) CloseHandle(hRadio);
+					fnCloseRadio(hFind);
+				}
+			}
+			FreeLibrary(mod);
+		}
+	}).detach();
 #endif
 }
 
+void BluetoothAdapter::applyDeviceSnapshot(bool hasRadio, bool enabled, const QVariantList& rawList) {
+	m_hasRadio = hasRadio;
+	m_enabled = enabled;
+	for (auto* d : m_owned) d->deleteLater();
+	m_owned.clear();
+	QVariantList list;
+	for (const QVariant& item : rawList) {
+		const QVariantMap m = item.toMap();
+		auto* dev = new BluetoothDevice(
+			m.value(QStringLiteral("name")).toString(),
+			m.value(QStringLiteral("addr")).toString(),
+			m.value(QStringLiteral("paired")).toBool(),
+			m.value(QStringLiteral("connected")).toBool(),
+			this);
+		m_owned.append(dev);
+		list.append(QVariant::fromValue(dev));
+	}
+	m_devices->setValues(list);
+	emit changed();
+}
+
 void BluetoothAdapter::setDiscovering(bool on) {
+	if (m_discovering == on) return;
 	m_discovering = on;
 	emit changed();
-	if (on) {
-		refresh();
 #ifdef _WIN32
-		ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
-#endif
+	if (on) {
+		// Run real Bluetooth inquiry scan on a worker thread so UI never blocks!
+		QPointer<BluetoothAdapter> self(this);
+		std::thread([self]() {
+			bool hasRadio = false;
+			bool enabled = false;
+			QVariantList found;
+			HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+			if (mod) {
+				auto fnFirstRadio = reinterpret_cast<FnBthFindFirstRadio>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
+				auto fnCloseRadio = reinterpret_cast<FnBthFindRadioClose>(GetProcAddress(mod, "BluetoothFindRadioClose"));
+				auto fnFirstDev = reinterpret_cast<FnBthFindFirstDevice>(GetProcAddress(mod, "BluetoothFindFirstDevice"));
+				auto fnNextDev = reinterpret_cast<FnBthFindNextDevice>(GetProcAddress(mod, "BluetoothFindNextDevice"));
+				auto fnCloseDev = reinterpret_cast<FnBthFindDeviceClose>(GetProcAddress(mod, "BluetoothFindDeviceClose"));
+				if (fnFirstRadio && fnCloseRadio) {
+					WinBthFindRadioParams rp{ sizeof(rp) };
+					HANDLE hRadio = nullptr;
+					HANDLE hFind = fnFirstRadio(&rp, &hRadio);
+					if (hFind) {
+						hasRadio = true;
+						enabled = true;
+						if (fnFirstDev && fnNextDev && fnCloseDev) {
+							WinBthDeviceSearchParams sp{};
+							sp.dwSize = sizeof(sp);
+							sp.fReturnAuthenticated = TRUE;
+							sp.fReturnRemembered = TRUE;
+							sp.fReturnConnected = TRUE;
+							sp.fReturnUnknown = TRUE;
+							sp.fIssueInquiry = TRUE;
+							sp.cTimeoutMultiplier = 2; // ~2.56s live inquiry
+							sp.hRadio = hRadio;
+							WinBthDeviceInfo di{};
+							di.dwSize = sizeof(di);
+							HANDLE hDev = fnFirstDev(&sp, &di);
+							if (hDev) {
+								do {
+									const QString name = QString::fromWCharArray(di.szName).trimmed();
+									const QString addr = QString::number(di.Address.ullLong, 16);
+									if (!name.isEmpty()) {
+										QVariantMap m;
+										m.insert(QStringLiteral("name"), name);
+										m.insert(QStringLiteral("addr"), addr);
+										m.insert(QStringLiteral("paired"), static_cast<bool>(di.fAuthenticated || di.fRemembered));
+										m.insert(QStringLiteral("connected"), static_cast<bool>(di.fConnected != FALSE));
+										found.append(m);
+									}
+								} while (fnNextDev(hDev, &di));
+								fnCloseDev(hDev);
+							}
+						}
+						if (hRadio) CloseHandle(hRadio);
+						fnCloseRadio(hFind);
+					}
+				}
+				FreeLibrary(mod);
+			}
+			QMetaObject::invokeMethod(qGuiApp, [self, hasRadio, enabled, found]() {
+				if (!self) return;
+				self->applyDeviceSnapshot(hasRadio, enabled, found);
+				self->setDiscovering(false);
+			}, Qt::QueuedConnection);
+		}).detach();
 	}
+#endif
 }
 
 void BluetoothAdapter::refresh() {
