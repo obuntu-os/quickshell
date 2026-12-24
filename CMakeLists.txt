@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 project(quickshell VERSION "0.3.2" LANGUAGES CXX C)
 
+# Native Windows Qt6/QML platform layer (runs real Obuntu .qml files on Windows via D3D11 RHI + Win32 AppBar + Hyprland IPC).
+# Leaves Linux Wayland/X11 configuration below 100% untouched.
+if (WIN32)
+	set(CMAKE_CXX_STANDARD 20)
+	set(CMAKE_CXX_STANDARD_REQUIRED ON)
+	add_subdirectory(src/windows)
+	return()
+endif()
+
 set(UNRELEASED_FEATURES)
 
 set(QT_MIN_VERSION "6.6.0")

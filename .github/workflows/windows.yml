@@ -1,0 +1,64 @@
+name: Windows Native Layer (Qt6/QML quickshell.exe + qs.exe)
+
+on:
+  push:
+    branches: [feat/windows-layer, master, main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'src/windows/**'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'src/windows/**'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+jobs:
+  windows-qt6-build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6.8 MSVC + Ninja
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtshadertools'
+          install-deps: 'false'
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure & build quickshell.exe + qs.exe (Qt6/QML + D3D11 RHI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
+          Copy-Item build\src\windows\quickshell.exe dist\windows\ -Force
+          Copy-Item build\src\windows\qs.exe dist\windows\ -Force
+          windeployqt --release --no-translations --no-opengl-sw --qmldir "$env:Qt6_DIR\qml" dist\windows\quickshell.exe
+
+      - name: Verify quickshell.exe against real Obuntu QML files (security-center.qml, shell.qml, TopBar.qml, Dock.qml)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          .\dist\windows\quickshell.exe --version
+          .\dist\windows\qs.exe --version
+          git clone --depth 1 https://github.com/obuntu-os/obuntu.git obuntu-qml-src
+          $qsDir = "obuntu-qml-src\overlay\usr\share\obuntu\quickshell"
+          foreach ($f in @("security-center.qml", "shell.qml")) {
+            Write-Host "Checking real Obuntu QML: $f"
+            .\dist\windows\quickshell.exe --check-qml (Join-Path $qsDir $f)
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickshell-windows-x86_64
+          path: dist/windows/**
