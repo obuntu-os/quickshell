@@ -586,8 +586,9 @@ private:
 	QByteArray m_buf;
 };
 
-class QsProcess : public QObject {
+class QsProcess : public QObject, public QQmlParserStatus {
 	Q_OBJECT
+	Q_INTERFACES(QQmlParserStatus)
 	Q_PROPERTY(QStringList command READ command WRITE setCommand NOTIFY commandChanged)
 	Q_PROPERTY(bool running READ running WRITE setRunning NOTIFY runningChanged)
 	Q_PROPERTY(bool stdinEnabled READ stdinEnabled WRITE setStdinEnabled NOTIFY stdinEnabledChanged)
@@ -608,6 +609,8 @@ public:
 	void setStderrObj(QObject* o) { m_stderr = o; emit stderrChanged(); }
 	Q_INVOKABLE void startDetached();
 	Q_INVOKABLE void write(const QString& data);
+	void classBegin() override {}
+	void componentComplete() override;
 signals:
 	void commandChanged();
 	void runningChanged();
@@ -624,6 +627,7 @@ private:
 	bool tryStartBuiltinWindowsProc();
 	QStringList m_command;
 	bool m_running = false;
+	bool m_complete = false;
 	bool m_stdinEnabled = false;
 	QObject* m_stdout = nullptr;
 	QObject* m_stderr = nullptr;
@@ -809,6 +813,7 @@ signals:
 	void rawEvent(const QVariant& event);
 private:
 	void pollWm();
+	QByteArray sendPipeRaw(const QByteArray& line);
 	QJsonObject sendPipeJson(const QByteArray& line);
 	ObjectModel* m_workspaces = nullptr;
 	ObjectModel* m_toplevels = nullptr;
@@ -818,6 +823,7 @@ private:
 	HyprWorkspace* m_focusedWs = nullptr;
 	HyprMonitor* m_monitor = nullptr;
 	HyprToplevel* m_activeTop = nullptr;
+	QByteArray m_lastRawState;
 	QTimer m_poll;
 };
 

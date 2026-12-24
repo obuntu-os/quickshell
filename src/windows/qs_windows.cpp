@@ -100,6 +100,16 @@ QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
 	const QString obuntuBin = localAppData + QStringLiteral("\\Obuntu\\bin");
 	const QString linuxBin = localAppData + QStringLiteral("\\Obuntu\\linux-bin");
 
+	// Fast-path: invoke Obuntu CLI shims directly via `obuntu-win.exe linux exec <cmd>` (zero cmd.exe middleman!)
+	const QString obuntuWinExe = obuntuBin + QStringLiteral("\\obuntu-win.exe");
+	if (QFileInfo::exists(obuntuWinExe)
+	    && QFileInfo::exists(linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".cmd"))) {
+		QStringList direct = { QStringLiteral("linux"), QStringLiteral("exec"), effectiveCmd };
+		direct.append(effectiveArgs);
+		args = direct;
+		return obuntuWinExe;
+	}
+
 	// Resolve `obuntu-*`, `flea`, `quickshell`, `qs`, `wpctl`, `nmcli`, etc. from Obuntu's native bin/shim dirs first
 	const QStringList candidates = {
 		obuntuBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
@@ -671,8 +681,19 @@ void QsProcess::setRunning(bool r) {
 	if (m_running == r) return;
 	m_running = r;
 	emit runningChanged();
+	if (!m_complete && r && m_command.isEmpty()) {
+		// Wait for componentComplete() so QML property evaluation order (`running: true` before `command: [...]`) never drops barstat.py!
+		return;
+	}
 	if (r) startProc();
 	else stopProc();
+}
+
+void QsProcess::componentComplete() {
+	m_complete = true;
+	if (m_running && !m_proc && !m_builtinTimer && !m_command.isEmpty()) {
+		startProc();
+	}
 }
 
 void QsProcess::startDetached() {
@@ -711,7 +732,8 @@ void QsProcess::emitBarstatSample() {
 			const quint64 dIdle = idle - m_prevIdle;
 			const quint64 dTotal = (kernel - m_prevKernel) + (user - m_prevUser);
 			if (dTotal > 0 && dTotal >= dIdle) {
-				cpuPct = qBound(0, static_cast<int>(((dTotal - dIdle) * 100ULL) / dTotal), 100);
+				const double pct = (static_cast<double>(dTotal - dIdle) * 100.0) / static_cast<double>(dTotal);
+				cpuPct = qBound(0, static_cast<int>(std::lround(pct)), 100);
 			}
 		}
 		m_prevIdle = idle;
@@ -1049,6 +1071,15 @@ void HyprToplevel::activate() {
 	bool ok = false;
 	qulonglong h = m_addr.toULongLong(&ok, 16);
 	if (ok && h) {
+		// First ask obuntu-win-wm to switch workspace & uncloak if minimized or on another workspace!
+		HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\obuntu-win-wm", GENERIC_READ | GENERIC_WRITE,
+		                          0, nullptr, OPEN_EXISTING, 0, nullptr);
+		if (pipe != INVALID_HANDLE_VALUE) {
+			QByteArray payload = QStringLiteral(R"({"cmd":"focus_window","hwnd":%1})").arg(h).toUtf8() + '\n';
+			DWORD written = 0;
+			WriteFile(pipe, payload.constData(), static_cast<DWORD>(payload.size()), &written, nullptr);
+			CloseHandle(pipe);
+		}
 		HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(h));
 		ShowWindow(hwnd, SW_RESTORE);
 		SetForegroundWindow(hwnd);
@@ -1091,11 +1122,11 @@ HyprlandSingleton::HyprlandSingleton(QObject* parent)
 	m_monitors->setValues({ QVariant::fromValue(m_monitor) });
 
 	connect(&m_poll, &QTimer::timeout, this, &HyprlandSingleton::pollWm);
-	m_poll.start(350);
+	m_poll.start(500);
 	QTimer::singleShot(50, this, &HyprlandSingleton::pollWm);
 }
 
-QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
+QByteArray HyprlandSingleton::sendPipeRaw(const QByteArray& line) {
 #ifdef _WIN32
 	HANDLE h = CreateFileW(L"\\\\.\\pipe\\obuntu-win-wm", GENERIC_READ | GENERIC_WRITE,
 	                       0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -1105,22 +1136,34 @@ QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
 	WriteFile(h, payload.constData(), static_cast<DWORD>(payload.size()), &written, nullptr);
 	QByteArray buf(16384, '\0');
 	DWORD readN = 0;
-	QJsonObject obj;
+	QByteArray out;
 	if (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &readN, nullptr) && readN > 0) {
-		auto doc = QJsonDocument::fromJson(buf.left(static_cast<int>(readN)));
-		if (doc.isObject()) obj = doc.object();
+		out = buf.left(static_cast<int>(readN));
 	}
 	CloseHandle(h);
-	return obj;
+	return out;
 #else
 	Q_UNUSED(line);
 	return {};
 #endif
 }
 
+QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
+	QByteArray raw = sendPipeRaw(line);
+	if (raw.isEmpty()) return {};
+	auto doc = QJsonDocument::fromJson(raw);
+	return doc.isObject() ? doc.object() : QJsonObject{};
+}
+
 void HyprlandSingleton::pollWm() {
-	QJsonObject resp = sendPipeJson(R"({"cmd":"get_state"})");
-	QJsonObject st = resp.value(QStringLiteral("state")).toObject();
+	QByteArray raw = sendPipeRaw(R"({"cmd":"get_state"})");
+	if (raw.isEmpty() || raw == m_lastRawState) {
+		// Unchanged WM state -> ZERO allocations, ZERO deleteLater() leaks, ZERO QML repaints!
+		return;
+	}
+	m_lastRawState = raw;
+	auto doc = QJsonDocument::fromJson(raw);
+	QJsonObject st = doc.isObject() ? doc.object().value(QStringLiteral("state")).toObject() : QJsonObject{};
 	if (st.isEmpty()) return;
 
 	int activeWs = st.value(QStringLiteral("active_workspace")).toInt(1);
