@@ -817,9 +817,10 @@ public:
 	QString name() const { return m_name; }
 	bool focused() const { return m_focused; }
 	bool active() const { return m_active; }
-	bool urgent() const { return false; }
+	bool urgent() const { return m_urgent; }
 	ObjectModel* toplevels() const { return m_toplevels; }
 	void setFocused(bool f) { if (m_focused != f || m_active != f) { m_focused = f; m_active = f; emit changed(); } }
+	void setUrgent(bool u) { if (m_urgent != u) { m_urgent = u; emit changed(); } }
 signals:
 	void changed();
 private:
@@ -827,6 +828,7 @@ private:
 	QString m_name;
 	bool m_focused = false;
 	bool m_active = false;
+	bool m_urgent = false;
 	ObjectModel* m_toplevels = nullptr;
 };
 
@@ -938,6 +940,22 @@ private:
 	HyprlandSingleton* m_hypr = nullptr;
 };
 
+class DesktopAction : public QObject {
+	Q_OBJECT
+	Q_PROPERTY(QString id READ id CONSTANT)
+	Q_PROPERTY(QString name READ name CONSTANT)
+	Q_PROPERTY(QString icon READ icon CONSTANT)
+public:
+	DesktopAction(const QString& id, const QString& name, const QString& target,
+	              const QString& mode, const QString& icon = QString(), QObject* parent = nullptr);
+	QString id() const { return m_id; }
+	QString name() const { return m_name; }
+	QString icon() const { return m_icon; }
+	Q_INVOKABLE void execute() const;
+private:
+	QString m_id, m_name, m_target, m_mode, m_icon;
+};
+
 class DesktopEntry : public QObject {
 	Q_OBJECT
 	Q_PROPERTY(QString id READ id CONSTANT)
@@ -964,11 +982,12 @@ public:
 	QStringList categories() const { return m_categories; }
 	QStringList command() const { return m_command; }
 	bool noDisplay() const { return false; }
-	QVariantList actions() const { return {}; }
+	QVariantList actions() const { return m_actions; }
 	Q_INVOKABLE void execute() const;
 private:
 	QString m_id, m_name, m_target, m_comment, m_icon, m_startupClass;
 	QStringList m_categories, m_command;
+	QVariantList m_actions;
 };
 
 class DesktopEntriesSingleton : public QObject {
@@ -1033,7 +1052,7 @@ class PwNodeAudio : public QObject {
 	Q_PROPERTY(qreal volume READ volume WRITE setVolume NOTIFY changed)
 	Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY changed)
 public:
-	PwNodeAudio(const QString& deviceId, bool isSink, QObject* parent = nullptr);
+	PwNodeAudio(const QString& deviceId, bool isSink, QObject* parent = nullptr, quint32 streamPid = 0);
 	qreal volume() const { return m_volume; }
 	void setVolume(qreal v);
 	bool muted() const { return m_muted; }
@@ -1044,6 +1063,7 @@ signals:
 private:
 	QString m_deviceId;
 	bool m_isSink = true;
+	quint32 m_streamPid = 0;
 	qreal m_volume = 0.5;
 	bool m_muted = false;
 };
@@ -1057,17 +1077,19 @@ class PwNode : public QObject {
 	Q_PROPERTY(bool isStream READ isStream CONSTANT)
 	Q_PROPERTY(PwNodeAudio* audio READ audio CONSTANT)
 public:
-	PwNode(const QString& deviceId, const QString& friendlyName, bool isSink, QObject* parent = nullptr);
+	PwNode(const QString& deviceId, const QString& friendlyName, bool isSink,
+	       QObject* parent = nullptr, bool isStream = false, quint32 streamPid = 0);
 	QString name() const { return m_deviceId; }
 	QString description() const { return m_friendly; }
 	QString nickname() const { return m_friendly; }
 	bool isSink() const { return m_isSink; }
-	bool isStream() const { return false; }
+	bool isStream() const { return m_isStream; }
 	PwNodeAudio* audio() const { return m_audio; }
 private:
 	QString m_deviceId;
 	QString m_friendly;
 	bool m_isSink = true;
+	bool m_isStream = false;
 	PwNodeAudio* m_audio = nullptr;
 };
 
@@ -1117,29 +1139,41 @@ class BluetoothDevice : public QObject {
 	Q_PROPERTY(bool paired READ paired NOTIFY changed)
 	Q_PROPERTY(bool connected READ connected NOTIFY changed)
 	Q_PROPERTY(bool trusted READ trusted WRITE setTrusted NOTIFY changed)
-	Q_PROPERTY(bool batteryAvailable READ batteryAvailable CONSTANT)
-	Q_PROPERTY(qreal battery READ battery CONSTANT)
+	Q_PROPERTY(bool batteryAvailable READ batteryAvailable NOTIFY changed)
+	Q_PROPERTY(qreal battery READ battery NOTIFY changed)
 public:
-	BluetoothDevice(const QString& name, const QString& addr, bool paired, bool connected, QObject* parent = nullptr)
-		: QObject(parent), m_name(name), m_addr(addr), m_paired(paired), m_connected(connected) {}
+	BluetoothDevice(const QString& name, const QString& addr, bool paired, bool connected,
+	                QObject* parent = nullptr, bool batteryAvailable = false, qreal battery = 1.0)
+		: QObject(parent), m_name(name), m_addr(addr), m_paired(paired), m_connected(connected),
+		  m_batteryAvailable(batteryAvailable), m_battery(battery) {}
 	QString name() const { return m_name; }
 	QString address() const { return m_addr; }
 	bool paired() const { return m_paired; }
 	bool connected() const { return m_connected; }
 	bool trusted() const { return m_trusted; }
 	void setTrusted(bool t) { m_trusted = t; emit changed(); }
-	bool batteryAvailable() const { return false; }
-	qreal battery() const { return 1.0; }
+	bool batteryAvailable() const { return m_batteryAvailable; }
+	qreal battery() const { return m_battery; }
+	void setBattery(bool avail, qreal level) {
+		if (m_batteryAvailable != avail || qAbs(m_battery - level) > 0.005) {
+			m_batteryAvailable = avail;
+			m_battery = level;
+			emit changed();
+		}
+	}
 	void setPaired(bool p) { if (m_paired != p) { m_paired = p; emit changed(); } }
 	void setConnected(bool c) { if (m_connected != c) { m_connected = c; emit changed(); } }
 	Q_INVOKABLE void connect();
 	Q_INVOKABLE void disconnect();
 	Q_INVOKABLE void pair();
+	Q_INVOKABLE void forget();
 signals:
 	void changed();
 private:
 	QString m_name, m_addr;
 	bool m_paired = false, m_connected = false, m_trusted = false;
+	bool m_batteryAvailable = false;
+	qreal m_battery = 1.0;
 };
 
 class BluetoothAdapter : public QObject {

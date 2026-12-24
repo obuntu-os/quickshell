@@ -40,6 +40,9 @@
 #include <dwmapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <setupapi.h>
+#include <devpkey.h>
 #include <wlanapi.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
@@ -1510,11 +1513,118 @@ using FnBthEnableIncoming = BOOL(WINAPI*)(HANDLE, BOOL);
 using FnBthEnableDiscovery = BOOL(WINAPI*)(HANDLE, BOOL);
 using FnBthAuthenticateDeviceEx = DWORD(WINAPI*)(HWND, HANDLE, WinBthDeviceInfo*, void*, DWORD);
 using FnBthSetServiceState = DWORD(WINAPI*)(HANDLE, const WinBthDeviceInfo*, const GUID*, DWORD);
+using FnBthRemoveDevice = DWORD(WINAPI*)(const WinBthAddress*);
 
 // Standard Bluetooth Service Class GUIDs (A2DP AudioSink, Handsfree, HID)
 static const GUID kBthAudioSinkUuid = { 0x0000110B, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
 static const GUID kBthHandsfreeUuid = { 0x0000111E, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
 static const GUID kBthHidUuid       = { 0x00001124, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
+
+// SetupAPI DEVPKEY_Bluetooth_Battery ({104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2)
+// Dynamically queries real Bluetooth headphone/mouse/keyboard battery percentage (0..100)
+// without requiring linking setupapi.lib directly.
+static QHash<QString, int> queryBluetoothBatteryByAddr() {
+	QHash<QString, int> map;
+	HMODULE mod = LoadLibraryW(L"setupapi.dll");
+	if (!mod) return map;
+	using FnGetClassDevsW = HDEVINFO(WINAPI*)(const GUID*, PCWSTR, HWND, DWORD);
+	using FnEnumDevInfo = BOOL(WINAPI*)(HDEVINFO, DWORD, PSP_DEVINFO_DATA);
+	using FnGetDevPropW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY*, DEVPROPTYPE*, PBYTE, DWORD, PDWORD, DWORD);
+	using FnGetInstIdW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, PWSTR, DWORD, PDWORD);
+	using FnDestroyDevList = BOOL(WINAPI*)(HDEVINFO);
+	auto fnDevs = reinterpret_cast<FnGetClassDevsW>(GetProcAddress(mod, "SetupDiGetClassDevsW"));
+	auto fnEnum = reinterpret_cast<FnEnumDevInfo>(GetProcAddress(mod, "SetupDiEnumDeviceInfo"));
+	auto fnProp = reinterpret_cast<FnGetDevPropW>(GetProcAddress(mod, "SetupDiGetDevicePropertyW"));
+	auto fnInst = reinterpret_cast<FnGetInstIdW>(GetProcAddress(mod, "SetupDiGetDeviceInstanceIdW"));
+	auto fnDest = reinterpret_cast<FnDestroyDevList>(GetProcAddress(mod, "SetupDiDestroyDeviceInfoList"));
+	if (fnDevs && fnEnum && fnProp && fnInst && fnDest) {
+		static const DEVPROPKEY kDevpkeyBtBattery = {
+			{ 0x104EA319, 0x6EE2, 0x4701, { 0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5 } }, 2
+		};
+		HDEVINFO info = fnDevs(nullptr, nullptr, nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+		if (info && info != INVALID_HANDLE_VALUE) {
+			SP_DEVINFO_DATA dd{};
+			dd.cbSize = sizeof(dd);
+			static const QRegularExpression kMacRx(QStringLiteral("(?:DEV_|_)([0-9A-Fa-f]{12})(?:[^0-9A-Fa-f]|$)"));
+			for (DWORD i = 0; fnEnum(info, i, &dd); ++i) {
+				WCHAR instBuf[512] = {};
+				if (!fnInst(info, &dd, instBuf, 512, nullptr)) continue;
+				const QString inst = QString::fromWCharArray(instBuf);
+				if (!inst.startsWith(QStringLiteral("BTHENUM\\"), Qt::CaseInsensitive)
+				    && !inst.startsWith(QStringLiteral("BTHLE"), Qt::CaseInsensitive)) {
+					continue;
+				}
+				DEVPROPTYPE ptype = 0;
+				BYTE pct = 0;
+				DWORD req = 0;
+				if (fnProp(info, &dd, &kDevpkeyBtBattery, &ptype, &pct, sizeof(pct), &req, 0) && pct <= 100) {
+					const QRegularExpressionMatch m = kMacRx.match(inst);
+					if (m.hasMatch()) {
+						const QString macHex = QString::number(m.captured(1).toULongLong(nullptr, 16), 16);
+						map.insert(macHex, static_cast<int>(pct));
+					}
+				}
+			}
+			fnDest(info);
+		}
+	}
+	FreeLibrary(mod);
+	return map;
+}
+
+// Per-app WASAPI audio session volume/mute query & control (real Pipewire stream parity!)
+static bool queryOrSetAudioSessionVolume(quint32 targetPid, bool writeVol, qreal& vol, bool writeMute, bool& muted) {
+	if (targetPid == 0) return false;
+	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	bool needUninit = SUCCEEDED(hrInit);
+	bool found = false;
+	IMMDeviceEnumerator* pEnum = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+	                               __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) && pEnum) {
+		IMMDevice* pDev = nullptr;
+		if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &pDev)) && pDev) {
+			IAudioSessionManager2* pMgr = nullptr;
+			if (SUCCEEDED(pDev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+			                             reinterpret_cast<void**>(&pMgr))) && pMgr) {
+				IAudioSessionEnumerator* pSessEnum = nullptr;
+				if (SUCCEEDED(pMgr->GetSessionEnumerator(&pSessEnum)) && pSessEnum) {
+					int count = 0;
+					pSessEnum->GetCount(&count);
+					for (int i = 0; i < count; ++i) {
+						IAudioSessionControl* pCtrl = nullptr;
+						if (FAILED(pSessEnum->GetSession(i, &pCtrl)) || !pCtrl) continue;
+						IAudioSessionControl2* pCtrl2 = nullptr;
+						if (SUCCEEDED(pCtrl->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&pCtrl2))) && pCtrl2) {
+							DWORD pid = 0;
+							if (SUCCEEDED(pCtrl2->GetProcessId(&pid)) && pid == targetPid) {
+								ISimpleAudioVolume* pVol = nullptr;
+								if (SUCCEEDED(pCtrl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&pVol))) && pVol) {
+									if (writeVol) pVol->SetMasterVolume(static_cast<float>(qBound(0.0, vol, 1.0)), nullptr);
+									if (writeMute) pVol->SetMute(muted ? TRUE : FALSE, nullptr);
+									float curV = 1.0f;
+									BOOL curM = FALSE;
+									if (SUCCEEDED(pVol->GetMasterVolume(&curV))) vol = curV;
+									if (SUCCEEDED(pVol->GetMute(&curM))) muted = (curM != FALSE);
+									found = true;
+									pVol->Release();
+								}
+							}
+							pCtrl2->Release();
+						}
+						pCtrl->Release();
+						if (found) break;
+					}
+					pSessEnum->Release();
+				}
+				pMgr->Release();
+			}
+			pDev->Release();
+		}
+		pEnum->Release();
+	}
+	if (needUninit) CoUninitialize();
+	return found;
+}
 
 // Undocumented-but-standard Windows Core Audio IPolicyConfig COM interface for switching default output/input endpoints
 static const GUID kClsidPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
@@ -4558,7 +4668,7 @@ HyprlandSingleton::HyprlandSingleton(QObject* parent)
 	QTimer::singleShot(50, this, &HyprlandSingleton::pollWm);
 }
 
-QByteArray HyprlandSingleton::sendPipeRaw(const QByteArray& line) {
+static QByteArray sendWmPipeRawSync(const QByteArray& line) {
 #ifdef _WIN32
 	HANDLE h = CreateFileW(L"\\\\.\\pipe\\obuntu-win-wm", GENERIC_READ | GENERIC_WRITE,
 	                       0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -4578,6 +4688,10 @@ QByteArray HyprlandSingleton::sendPipeRaw(const QByteArray& line) {
 	Q_UNUSED(line);
 	return {};
 #endif
+}
+
+QByteArray HyprlandSingleton::sendPipeRaw(const QByteArray& line) {
+	return sendWmPipeRawSync(line);
 }
 
 QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
@@ -4611,7 +4725,7 @@ void HyprlandSingleton::pollWm() {
 	if (g_wmPollInFlight.exchange(true)) return;
 	QPointer<HyprlandSingleton> self(this);
 	QThreadPool::globalInstance()->start([self]() {
-		const QByteArray raw = HyprlandSingleton::sendPipeRaw(R"({"cmd":"get_state"})");
+		const QByteArray raw = sendWmPipeRawSync(R"({"cmd":"get_state"})");
 		g_wmPollInFlight.store(false);
 		if (raw.isEmpty() || !self) return;
 		QMetaObject::invokeMethod(qGuiApp, [self, raw]() {
@@ -4635,6 +4749,7 @@ void HyprlandSingleton::pollWm() {
 
 			QVariantList allTops;
 			QHash<int, QVariantList> perWs;
+			QSet<int> urgentWs;
 			for (const auto& v : st.value(QStringLiteral("windows")).toArray()) {
 				QJsonObject w = v.toObject();
 				qulonglong hwnd = static_cast<qulonglong>(w.value(QStringLiteral("hwnd")).toDouble());
@@ -4662,6 +4777,7 @@ void HyprlandSingleton::pollWm() {
 				int wsId = w.value(QStringLiteral("workspace")).toInt(1);
 				bool focused = w.value(QStringLiteral("focused")).toBool(false);
 				bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
+				if (w.value(QStringLiteral("urgent")).toBool(false) && !focused) urgentWs.insert(wsId);
 				HyprWorkspace* wsPtr = minimized
 					? self->m_minimizedWs
 					: ((wsId >= 1 && wsId <= self->m_wsList.size()) ? self->m_wsList[wsId - 1] : self->m_focusedWs);
@@ -4673,6 +4789,7 @@ void HyprlandSingleton::pollWm() {
 			}
 			for (auto* ws : self->m_wsList) {
 				ws->toplevels()->setValues(perWs.value(ws->id()));
+				ws->setUrgent(urgentWs.contains(ws->id()));
 			}
 			self->m_toplevels->setValues(allTops);
 			PanelWindow::ensureWorkAreasIntact();
@@ -4756,6 +4873,56 @@ void HyprlandSingleton::refreshToplevels() { pollWm(); }
 // ============================================================================
 // DesktopEntriesSingleton (Real Windows Start Menu .lnk + Obuntu Apps)
 // ============================================================================
+DesktopAction::DesktopAction(const QString& id, const QString& name, const QString& target,
+                             const QString& mode, const QString& icon, QObject* parent)
+	: QObject(parent), m_id(id), m_name(name), m_target(target), m_mode(mode), m_icon(icon) {}
+
+void DesktopAction::execute() const {
+	if (m_target.isEmpty()) return;
+#ifdef _WIN32
+	if (m_mode == QStringLiteral("runas")) {
+		const std::wstring wtarget = m_target.toStdWString();
+		ShellExecuteW(nullptr, L"runas", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		return;
+	}
+	if (m_mode == QStringLiteral("open-location")) {
+		QString resolved = m_target;
+		if (resolved.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)) {
+			const QString exe = resolveShortcutTargetExe(resolved);
+			if (!exe.isEmpty()) resolved = exe;
+		}
+		const QString dir = QFileInfo(resolved).absolutePath();
+		if (!dir.isEmpty()) {
+			QStringList args = { dir };
+			QString prog = resolveWindowsCommand(QStringLiteral("flea-gui"), args);
+			startDetachedNoWindow(prog, args);
+		}
+		return;
+	}
+#endif
+	// "new-window" mode: launch fresh instance cleanly (with --new-window for browsers/editors)
+	if (m_target.startsWith(QStringLiteral("obuntu-"))) {
+		QStringList parts = QProcess::splitCommand(m_target);
+		if (!parts.isEmpty()) {
+			QStringList args = parts.mid(1);
+			QString prog = resolveWindowsCommand(parts.first(), args);
+			startDetachedNoWindow(prog, args);
+			return;
+		}
+	}
+#ifdef _WIN32
+	const QString low = m_target.toLower();
+	const bool wantsFlag = low.contains(QStringLiteral("chrome"))
+		|| low.contains(QStringLiteral("brave"))
+		|| low.contains(QStringLiteral("edge"))
+		|| low.contains(QStringLiteral("firefox"))
+		|| low.contains(QStringLiteral("zen"))
+		|| low.contains(QStringLiteral("code"));
+	const std::wstring wtarget = m_target.toStdWString();
+	ShellExecuteW(nullptr, L"open", wtarget.c_str(), wantsFlag ? L"--new-window" : nullptr, nullptr, SW_SHOWNORMAL);
+#endif
+}
+
 DesktopEntry::DesktopEntry(const QString& id, const QString& name, const QString& launchTarget,
                            const QStringList& categories, const QString& startupClass,
                            const QString& comment, const QString& icon, QObject* parent)
@@ -4767,7 +4934,24 @@ DesktopEntry::DesktopEntry(const QString& id, const QString& name, const QString
 	  m_icon(icon),
 	  m_startupClass(startupClass),
 	  m_categories(categories),
-	  m_command({ launchTarget }) {}
+	  m_command({ launchTarget }) {
+	// Real native desktop actions (powers AppContextMenu & AppWindowPreview "Open in new window", Run as Admin, Open Location)
+	const bool isUri = launchTarget.contains(QStringLiteral(":")) && !launchTarget.contains(QLatin1Char('\\')) && !launchTarget.contains(QLatin1Char('/'));
+	if (!isUri && !launchTarget.isEmpty()) {
+		m_actions.append(QVariant::fromValue(new DesktopAction(
+			QStringLiteral("new-window"), QStringLiteral("Open in new window"), launchTarget,
+			QStringLiteral("new-window"), icon, this)));
+	}
+	if (launchTarget.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
+	    || launchTarget.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)) {
+		m_actions.append(QVariant::fromValue(new DesktopAction(
+			QStringLiteral("run-as-admin"), QStringLiteral("Run as Administrator"), launchTarget,
+			QStringLiteral("runas"), icon, this)));
+		m_actions.append(QVariant::fromValue(new DesktopAction(
+			QStringLiteral("open-location"), QStringLiteral("Open file location"), launchTarget,
+			QStringLiteral("open-location"), icon, this)));
+	}
+}
 
 void DesktopEntry::execute() const {
 	if (m_target.isEmpty()) return;
@@ -5052,10 +5236,14 @@ UPowerSingleton::UPowerSingleton(QObject* parent) : QObject(parent), m_dev(new U
 // ============================================================================
 // PipewireSingleton (Real Win32 Core Audio WASAPI Sinks & Sources)
 // ============================================================================
-PwNodeAudio::PwNodeAudio(const QString& deviceId, bool isSink, QObject* parent)
-	: QObject(parent), m_deviceId(deviceId), m_isSink(isSink) {
+PwNodeAudio::PwNodeAudio(const QString& deviceId, bool isSink, QObject* parent, quint32 streamPid)
+	: QObject(parent), m_deviceId(deviceId), m_isSink(isSink), m_streamPid(streamPid) {
 #ifdef _WIN32
-	queryEndpointVolume(m_deviceId, m_isSink, m_volume, m_muted);
+	if (m_streamPid != 0) {
+		queryOrSetAudioSessionVolume(m_streamPid, false, m_volume, false, m_muted);
+	} else {
+		queryEndpointVolume(m_deviceId, m_isSink, m_volume, m_muted);
+	}
 #endif
 }
 
@@ -5064,7 +5252,11 @@ void PwNodeAudio::setVolume(qreal v) {
 	if (qAbs(m_volume - clamped) < 0.002) return;
 	m_volume = clamped;
 #ifdef _WIN32
-	setEndpointVolume(m_deviceId, m_isSink, m_volume, true, m_muted, false);
+	if (m_streamPid != 0) {
+		queryOrSetAudioSessionVolume(m_streamPid, true, m_volume, false, m_muted);
+	} else {
+		setEndpointVolume(m_deviceId, m_isSink, m_volume, true, m_muted, false);
+	}
 #endif
 	emit changed();
 }
@@ -5073,7 +5265,11 @@ void PwNodeAudio::setMuted(bool m) {
 	if (m_muted == m) return;
 	m_muted = m;
 #ifdef _WIN32
-	setEndpointVolume(m_deviceId, m_isSink, m_volume, false, m_muted, true);
+	if (m_streamPid != 0) {
+		queryOrSetAudioSessionVolume(m_streamPid, false, m_volume, true, m_muted);
+	} else {
+		setEndpointVolume(m_deviceId, m_isSink, m_volume, false, m_muted, true);
+	}
 #endif
 	emit changed();
 }
@@ -5086,12 +5282,14 @@ void PwNodeAudio::updateFromSystem(qreal v, bool m) {
 	}
 }
 
-PwNode::PwNode(const QString& deviceId, const QString& friendlyName, bool isSink, QObject* parent)
+PwNode::PwNode(const QString& deviceId, const QString& friendlyName, bool isSink,
+               QObject* parent, bool isStream, quint32 streamPid)
 	: QObject(parent),
 	  m_deviceId(deviceId),
 	  m_friendly(friendlyName),
 	  m_isSink(isSink),
-	  m_audio(new PwNodeAudio(deviceId, isSink, this)) {}
+	  m_isStream(isStream),
+	  m_audio(new PwNodeAudio(deviceId, isSink, this, streamPid)) {}
 
 PipewireSingleton::PipewireSingleton(QObject* parent)
 	: QObject(parent), m_nodes(new ObjectModel(this)) {
@@ -5176,6 +5374,62 @@ void PipewireSingleton::refresh() {
 		};
 		scanFlow(eRender, true, defRenderId);
 		scanFlow(eCapture, false, defCaptureId);
+
+		// Enumerate active per-app WASAPI audio streams (IAudioSessionManager2) for real Pipewire stream parity
+		IMMDevice* pDefRender = nullptr;
+		if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &pDefRender)) && pDefRender) {
+			IAudioSessionManager2* pMgr = nullptr;
+			if (SUCCEEDED(pDefRender->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+			                                   reinterpret_cast<void**>(&pMgr))) && pMgr) {
+				IAudioSessionEnumerator* pSessEnum = nullptr;
+				if (SUCCEEDED(pMgr->GetSessionEnumerator(&pSessEnum)) && pSessEnum) {
+					int sCount = 0;
+					pSessEnum->GetCount(&sCount);
+					QSet<quint32> seenPids;
+					for (int i = 0; i < sCount; ++i) {
+						IAudioSessionControl* pCtrl = nullptr;
+						if (FAILED(pSessEnum->GetSession(i, &pCtrl)) || !pCtrl) continue;
+						AudioSessionState st = AudioSessionStateExpired;
+						pCtrl->GetState(&st);
+						IAudioSessionControl2* pCtrl2 = nullptr;
+						if (st != AudioSessionStateExpired
+						    && SUCCEEDED(pCtrl->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&pCtrl2))) && pCtrl2) {
+							DWORD pid = 0;
+							if (SUCCEEDED(pCtrl2->GetProcessId(&pid)) && pid > 0 && !seenPids.contains(pid)) {
+								seenPids.insert(pid);
+								QString appName;
+								LPWSTR disp = nullptr;
+								if (SUCCEEDED(pCtrl->GetDisplayName(&disp)) && disp) {
+									appName = QString::fromWCharArray(disp).trimmed();
+									CoTaskMemFree(disp);
+								}
+								if (appName.isEmpty() || appName.startsWith(QLatin1Char('@'))) {
+									HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+									if (hProc) {
+										WCHAR pbuf[MAX_PATH] = {};
+										DWORD plen = MAX_PATH;
+										if (QueryFullProcessImageNameW(hProc, 0, pbuf, &plen) && plen > 0) {
+											appName = QFileInfo(QString::fromWCharArray(pbuf, static_cast<int>(plen))).completeBaseName();
+										}
+										CloseHandle(hProc);
+									}
+								}
+								if (appName.isEmpty()) appName = QStringLiteral("App %1").arg(pid);
+								auto* streamNode = new PwNode(
+									QStringLiteral("stream:%1").arg(pid), appName, true, this, true, pid);
+								m_owned.append(streamNode);
+								list.append(QVariant::fromValue(streamNode));
+							}
+							pCtrl2->Release();
+						}
+						pCtrl->Release();
+					}
+					pSessEnum->Release();
+				}
+				pMgr->Release();
+			}
+			pDefRender->Release();
+		}
 		pEnum->Release();
 	}
 	if (needUninit) CoUninitialize();
@@ -5301,6 +5555,34 @@ void BluetoothDevice::pair() {
 #endif
 }
 
+void BluetoothDevice::forget() {
+#ifdef _WIN32
+	bool ok = false;
+	const quint64 addr = m_addr.toULongLong(&ok, 16);
+	if (!ok || !addr) return;
+	QPointer<BluetoothDevice> self(this);
+	std::thread([self, addr]() {
+		HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+		bool removedOk = false;
+		if (mod) {
+			auto fnRem = reinterpret_cast<FnBthRemoveDevice>(GetProcAddress(mod, "BluetoothRemoveDevice"));
+			if (fnRem) {
+				WinBthAddress ba{};
+				ba.ullLong = addr;
+				removedOk = (fnRem(&ba) == ERROR_SUCCESS);
+			}
+			FreeLibrary(mod);
+		}
+		QMetaObject::invokeMethod(qGuiApp, [self, removedOk]() {
+			if (self && removedOk) {
+				self->setConnected(false);
+				self->setPaired(false);
+			}
+		}, Qt::QueuedConnection);
+	}).detach();
+#endif
+}
+
 BluetoothAdapter::BluetoothAdapter(QObject* parent)
 	: QObject(parent), m_devices(new ObjectModel(this)) {
 	refresh();
@@ -5347,7 +5629,9 @@ void BluetoothAdapter::applyDeviceSnapshot(bool hasRadio, bool enabled, const QV
 			m.value(QStringLiteral("addr")).toString(),
 			m.value(QStringLiteral("paired")).toBool(),
 			m.value(QStringLiteral("connected")).toBool(),
-			this);
+			this,
+			m.value(QStringLiteral("batteryAvailable")).toBool(),
+			m.value(QStringLiteral("battery"), 1.0).toDouble());
 		m_owned.append(dev);
 		list.append(QVariant::fromValue(dev));
 	}
@@ -5395,6 +5679,7 @@ void BluetoothAdapter::setDiscovering(bool on) {
 							di.dwSize = sizeof(di);
 							HANDLE hDev = fnFirstDev(&sp, &di);
 							if (hDev) {
+								const QHash<QString, int> battMap = queryBluetoothBatteryByAddr();
 								do {
 									const QString name = QString::fromWCharArray(di.szName).trimmed();
 									const QString addr = QString::number(di.Address.ullLong, 16);
@@ -5404,6 +5689,10 @@ void BluetoothAdapter::setDiscovering(bool on) {
 										m.insert(QStringLiteral("addr"), addr);
 										m.insert(QStringLiteral("paired"), static_cast<bool>(di.fAuthenticated || di.fRemembered));
 										m.insert(QStringLiteral("connected"), static_cast<bool>(di.fConnected != FALSE));
+										if (battMap.contains(addr)) {
+											m.insert(QStringLiteral("batteryAvailable"), true);
+											m.insert(QStringLiteral("battery"), battMap.value(addr) / 100.0);
+										}
 										found.append(m);
 									}
 								} while (fnNextDev(hDev, &di));
@@ -5467,11 +5756,14 @@ void BluetoothAdapter::refresh() {
 				di.dwSize = sizeof(di);
 				HANDLE hDev = fnFirstDev(&sp, &di);
 				if (hDev) {
+					const QHash<QString, int> battMap = queryBluetoothBatteryByAddr();
 					do {
 						const QString name = QString::fromWCharArray(di.szName).trimmed();
 						const QString addr = QString::number(di.Address.ullLong, 16);
 						if (!name.isEmpty()) {
-							auto* dev = new BluetoothDevice(name, addr, di.fAuthenticated || di.fRemembered, di.fConnected != FALSE, this);
+							const bool hasBatt = battMap.contains(addr);
+							const qreal battLvl = hasBatt ? (battMap.value(addr) / 100.0) : 1.0;
+							auto* dev = new BluetoothDevice(name, addr, di.fAuthenticated || di.fRemembered, di.fConnected != FALSE, this, hasBatt, battLvl);
 							m_owned.append(dev);
 							list.append(QVariant::fromValue(dev));
 						}
@@ -5637,6 +5929,7 @@ void registerQmlModules(QQmlEngine& engine) {
 
 	qmlRegisterAnonymousType<ObjectModel>("Quickshell", 1);
 	qmlRegisterAnonymousType<QsScreen>("Quickshell", 1);
+	qmlRegisterAnonymousType<DesktopAction>("Quickshell", 1);
 	qmlRegisterAnonymousType<DesktopEntry>("Quickshell", 1);
 	qmlRegisterAnonymousType<HyprWorkspace>("Quickshell.Hyprland", 1);
 	qmlRegisterAnonymousType<HyprMonitor>("Quickshell.Hyprland", 1);
