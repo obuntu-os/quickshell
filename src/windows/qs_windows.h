@@ -482,6 +482,7 @@ signals:
 	void implicitHeightChanged();
 	void maskChanged();
 protected:
+	bool event(QEvent* ev) override;
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:
@@ -612,6 +613,7 @@ public:
 signals:
 	void layoutChanged();
 protected:
+	bool event(QEvent* ev) override;
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:

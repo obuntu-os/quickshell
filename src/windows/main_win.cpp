@@ -151,6 +151,11 @@ int main(int argc, char* argv[]) {
 		return 1;
 	}
 
+	// Desktop shell mode (`shell.qml`): never quit the shell if a popup or FloatingWindow closes!
+	if (fi.fileName().compare(QStringLiteral("shell.qml"), Qt::CaseInsensitive) == 0) {
+		app.setQuitOnLastWindowClosed(false);
+	}
+
 	// Post-startup + post-Late.qml + periodic idle memory trim (zero visual impact, drops Private/WS sharply)
 	qswin::setActiveQmlEngine(&engine);
 	QTimer::singleShot(2500, &engine, []() { qswin::performMemoryTrim(); });

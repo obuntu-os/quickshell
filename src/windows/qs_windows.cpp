@@ -2046,6 +2046,7 @@ void WlrLayershellAttached::setNs(const QString& v) {
 // ============================================================================
 PanelWindow::PanelWindow(QWindow* parent)
 	: QQuickWindow(parent), m_anchors(new QsAnchors(this)), m_margins(new QsMargins(this)) {
+	setTitle(QString());
 	setFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
 	setColor(Qt::transparent);
 	// Release D3D11 swapchains & textures immediately when hidden overlays close
@@ -2201,6 +2202,24 @@ void PanelWindow::syncGeometry() {
 	}
 	applyWin32PanelFlags(false);
 	registerAppBarIfNeeded(target);
+}
+
+bool PanelWindow::event(QEvent* ev) {
+	// Native OS shell surface: NEVER allow Alt+F4 / WM_CLOSE to close TopBar, Dock, or kill quickshell!
+	if (ev && ev->type() == QEvent::Close) {
+		ev->ignore();
+#ifdef _WIN32
+		// If Alt+F4 hits a dismissible popup/modal panel, dismiss it cleanly like Escape instead of closing the shell.
+		if (m_exclusiveZone == 0 && m_focusable && !g_activeGrabs.isEmpty()) {
+			const auto grabs = g_activeGrabs;
+			for (auto* g : grabs) {
+				if (g && g->active()) g->dismissFromHook(0);
+			}
+		}
+#endif
+		return true;
+	}
+	return QQuickWindow::event(ev);
 }
 
 void PanelWindow::showEvent(QShowEvent* ev) {
@@ -2415,6 +2434,7 @@ void FloatingWindow::hideEvent(QHideEvent* ev) {
 // ============================================================================
 PopupWindow::PopupWindow(QWindow* parent)
 	: QQuickWindow(parent), m_anchor(new QsPopupAnchor(this)) {
+	setTitle(QString());
 	setFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
 	setColor(Qt::transparent);
 	setPersistentSceneGraph(false);
@@ -2547,6 +2567,15 @@ void PopupWindow::reposition(bool activateIfGrab) {
 #else
 	Q_UNUSED(activateIfGrab);
 #endif
+}
+
+bool PopupWindow::event(QEvent* ev) {
+	if (ev && ev->type() == QEvent::Close) {
+		ev->ignore();
+		hide();
+		return true;
+	}
+	return QQuickWindow::event(ev);
 }
 
 void PopupWindow::showEvent(QShowEvent* ev) {
@@ -3562,7 +3591,13 @@ void HyprToplevel::close() {
 	bool ok = false;
 	qulonglong h = m_addr.toULongLong(&ok, 16);
 	if (ok && h) {
-		PostMessageW(reinterpret_cast<HWND>(static_cast<uintptr_t>(h)), WM_CLOSE, 0, 0);
+		HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(h));
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hwnd, &pid);
+		if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == 0) {
+			return; // Never close shell PanelWindows/TopBar/Dock
+		}
+		PostMessageW(hwnd, WM_CLOSE, 0, 0);
 	}
 #endif
 }
@@ -3678,10 +3713,28 @@ void HyprlandSingleton::pollWm() {
 	for (const auto& v : st.value(QStringLiteral("windows")).toArray()) {
 		QJsonObject w = v.toObject();
 		qulonglong hwnd = static_cast<qulonglong>(w.value(QStringLiteral("hwnd")).toDouble());
+#ifdef _WIN32
+		// Never expose Quickshell's own native shell surfaces (TopBar, Dock, QuickPanel, overlays)
+		// as closable app windows in TopBar ("× quickshell"), Dock, or Exposé!
+		if (hwnd) {
+			HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+			const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+			if (ex & WS_EX_TOOLWINDOW) continue;
+			DWORD pid = 0;
+			GetWindowThreadProcessId(hw, &pid);
+			if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hw, GWL_STYLE) & WS_CAPTION) == 0) {
+				continue;
+			}
+		}
+#endif
 		QString addr = QString::number(hwnd, 16);
 		QString title = w.value(QStringLiteral("title")).toString();
 		QString appId = w.value(QStringLiteral("process_name")).toString();
 		if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
+		if (appId.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0
+		    && (title.isEmpty() || title.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0)) {
+			continue;
+		}
 		recordRunningProcessExe(appId, hwnd);
 		int wsId = w.value(QStringLiteral("workspace")).toInt(1);
 		bool focused = w.value(QStringLiteral("focused")).toBool(false);
@@ -3734,6 +3787,17 @@ void HyprlandSingleton::dispatch(const QString& request) {
 		sendPipeJson(R"({"cmd":"toggle_fullscreen"})");
 		pollWm();
 	} else if (r == QStringLiteral("killactive")) {
+#ifdef _WIN32
+		// Protect native shell surfaces from TopBar's "×" or killactive hotkey!
+		HWND fg = GetForegroundWindow();
+		if (fg) {
+			DWORD pid = 0;
+			GetWindowThreadProcessId(fg, &pid);
+			if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION) == 0) {
+				return;
+			}
+		}
+#endif
 		sendPipeJson(R"({"cmd":"close_active"})");
 		pollWm();
 	} else if (r.startsWith(QStringLiteral("focuswindow address:"))) {
