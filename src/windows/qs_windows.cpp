@@ -1285,8 +1285,9 @@ void setActiveQmlEngine(QQmlEngine* engine) {
 
 void performMemoryTrim() {
 	if (g_activeEngine) {
+		// Never call trimComponentCache() at runtime on an active engine with dynamic Loaders/Repeaters
+		// (Qt 6.8 can free QQmlTypeData still referenced by live bindings/timers). collectGarbage() is safe.
 		g_activeEngine->collectGarbage();
-		g_activeEngine->trimComponentCache();
 	}
 #ifdef _WIN32
 	SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
@@ -2395,8 +2396,6 @@ void PanelWindow::showEvent(QShowEvent* ev) {
 void PanelWindow::hideEvent(QHideEvent* ev) {
 	unregisterAppBar();
 	QQuickWindow::hideEvent(ev);
-	// Release D3D11 swapchain & textures immediately for closed overlays (slashes idle Private RAM!)
-	releaseResources();
 	scheduleIdleTrim();
 }
 
@@ -2404,6 +2403,7 @@ void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (!hwnd) return;
+	SetWindowTextW(hwnd, L"");
 	const bool isBackdrop = (m_layerNs == QStringLiteral("obuntu-panel-backdrop"))
 		|| (m_layerNs == QStringLiteral("obuntu-desktop"));
 	const bool clickThrough = isBackdrop || (m_mask != nullptr && m_mask->isEmptyMask());
@@ -2588,7 +2588,6 @@ void FloatingWindow::showEvent(QShowEvent* ev) {
 
 void FloatingWindow::hideEvent(QHideEvent* ev) {
 	QQuickWindow::hideEvent(ev);
-	releaseResources();
 	scheduleIdleTrim();
 }
 
@@ -2760,6 +2759,7 @@ void PopupWindow::reposition(bool activateIfGrab) {
 #ifdef _WIN32
 	HWND hwnd = reinterpret_cast<HWND>(winId());
 	if (hwnd) {
+		SetWindowTextW(hwnd, L"");
 		if (!usedPhysDesktopCursor) {
 			const qreal dpr = sc ? sc->devicePixelRatio() : devicePixelRatio();
 			const QRect sg = sc ? sc->geometry() : QRect(0, 0, 1920, 1080);
@@ -2814,7 +2814,6 @@ void PopupWindow::showEvent(QShowEvent* ev) {
 void PopupWindow::hideEvent(QHideEvent* ev) {
 	syncGrabRegistration();
 	QQuickWindow::hideEvent(ev);
-	releaseResources();
 	scheduleIdleTrim();
 }
 
