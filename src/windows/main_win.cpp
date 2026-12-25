@@ -10,6 +10,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QTextStream>
 #include <QThreadPool>
 #include <QTimer>
@@ -115,6 +116,11 @@ int main(int argc, char* argv[]) {
 		}
 	}
 	const QString mirrorImportRoot = qswin::prepareQsImportMirror(rootDir);
+	auto cleanupMirror = qScopeGuard([mirrorImportRoot, rootDir]() {
+		if (!mirrorImportRoot.isEmpty() && mirrorImportRoot != rootDir && mirrorImportRoot.contains(QStringLiteral("qml-"))) {
+			QDir(mirrorImportRoot).removeRecursively();
+		}
+	});
 	engine.addImportPath(mirrorImportRoot);
 	engine.addImportPath(rootDir);
 

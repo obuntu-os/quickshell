@@ -22,6 +22,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QStandardPaths>
 #include <QThreadPool>
@@ -53,12 +54,15 @@
 #include <powrprof.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <dxgi.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <thread>
+#include <vector>
 #endif
 
 namespace qswin {
@@ -228,20 +232,15 @@ QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
 		return obuntuWinExe;
 	}
 
-	// Resolve `flea`, `quickshell`, `qs`, etc. from Obuntu's native bin/shim dirs first
+	// Resolve `flea`, `quickshell`, `qs`, etc. from Obuntu's native bin/shim dirs first.
+	// Security: NEVER wrap `.cmd` shims in `cmd.exe /C` (prevents `& | > %VAR%` shell metacharacter injection);
+	// `.cmd` shims are already dispatched safely above via `obuntu-win.exe linux cmd <cmd>`.
 	const QStringList candidates = {
 		obuntuBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
-		linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".cmd"),
 		linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
 	};
 	for (const auto& c : candidates) {
 		if (QFileInfo::exists(c)) {
-			if (c.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive)) {
-				QStringList wrapped = { QStringLiteral("/C"), c };
-				wrapped.append(effectiveArgs);
-				args = wrapped;
-				return QStringLiteral("cmd.exe");
-			}
 			args = effectiveArgs;
 			return c;
 		}
@@ -538,6 +537,76 @@ bool disconnectWinWifi() {
 		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
 			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
 				if (WlanDisconnect(hClient, &pIfList->InterfaceInfo[i].InterfaceGuid, nullptr) == ERROR_SUCCESS) {
+					ok = true;
+				}
+			}
+			WlanFreeMemory(pIfList);
+		}
+		WlanCloseHandle(hClient, nullptr);
+	}
+	return ok;
+}
+
+bool isSafeWinAdapterName(const QString& name) {
+	if (name.isEmpty() || name.size() > 128) return false;
+	for (const QChar ch : name) {
+		const ushort u = ch.unicode();
+		if (u < 0x20 || u == 0x7F || ch == QLatin1Char('"') || ch == QLatin1Char('\'')
+		    || ch == QLatin1Char(';') || ch == QLatin1Char('&') || ch == QLatin1Char('|')
+		    || ch == QLatin1Char('<') || ch == QLatin1Char('>') || ch == QLatin1Char('=')) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Native Win32 WlanConnect() by SSID (zero netsh.exe subprocess, zero SSID argument injection)
+bool connectWinWifiBySsid(const QString& ssid) {
+	const QByteArray ssidUtf8 = ssid.toUtf8();
+	if (ssidUtf8.isEmpty() || ssidUtf8.size() > DOT11_SSID_MAX_LENGTH) return false;
+	for (const QChar ch : ssid) {
+		const ushort u = ch.unicode();
+		if (u < 0x20 || u == 0x7F) return false;
+	}
+
+	bool ok = false;
+	DWORD ver = 0;
+	HANDLE hClient = nullptr;
+	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
+		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+			DOT11_SSID dot11Ssid{};
+			dot11Ssid.uSSIDLength = static_cast<ULONG>(ssidUtf8.size());
+			std::memcpy(dot11Ssid.ucSSID, ssidUtf8.constData(), dot11Ssid.uSSIDLength);
+
+			for (DWORD i = 0; i < pIfList->dwNumberOfItems && !ok; ++i) {
+				const GUID& ifGuid = pIfList->InterfaceInfo[i].InterfaceGuid;
+				QString matchedProfile;
+				PWLAN_PROFILE_INFO_LIST pProfList = nullptr;
+				if (WlanGetProfileList(hClient, &ifGuid, nullptr, &pProfList) == ERROR_SUCCESS && pProfList) {
+					for (DWORD p = 0; p < pProfList->dwNumberOfItems; ++p) {
+						const QString pname = QString::fromWCharArray(pProfList->ProfileInfo[p].strProfileName);
+						if (pname == ssid) {
+							matchedProfile = pname;
+							break;
+						}
+						if (matchedProfile.isEmpty() && pname.compare(ssid, Qt::CaseInsensitive) == 0) {
+							matchedProfile = pname;
+						}
+					}
+					WlanFreeMemory(pProfList);
+				}
+				if (matchedProfile.isEmpty()) continue;
+
+				std::wstring wProf = matchedProfile.toStdWString();
+				WLAN_CONNECTION_PARAMETERS params{};
+				params.wlanConnectionMode = wlan_connection_mode_profile;
+				params.strProfile = wProf.c_str();
+				params.pDot11Ssid = &dot11Ssid;
+				params.pDesiredBssidList = nullptr;
+				params.dot11BssType = dot11_BSS_type_any;
+				params.dwFlags = 0;
+				if (WlanConnect(hClient, &ifGuid, &params, nullptr) == ERROR_SUCCESS) {
 					ok = true;
 				}
 			}
@@ -1263,6 +1332,84 @@ QByteArray buildWinDisplayStateJson() {
 	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
 }
 
+// Per-monitor Windows 10/11 DPI scale setter via DisplayConfigSetDeviceInfo (SET_DPI_SCALE = -4)
+bool setWinDisplayDpiScale(const QString& devName, double targetScale) {
+	static constexpr int kDpiSteps[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+	static constexpr int kNumSteps = static_cast<int>(sizeof(kDpiSteps) / sizeof(kDpiSteps[0]));
+	const int targetPct = static_cast<int>(std::lround(targetScale * 100.0));
+	int targetIdx = -1;
+	int bestDist = 9999;
+	for (int i = 0; i < kNumSteps; ++i) {
+		const int d = qAbs(kDpiSteps[i] - targetPct);
+		if (d < bestDist) { bestDist = d; targetIdx = i; }
+	}
+	if (targetIdx < 0 || bestDist > 15) return false;
+
+	UINT32 numPaths = 0, numModes = 0;
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+		return false;
+	}
+	std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+	std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+		return false;
+	}
+
+	struct WinDpiScaleGet {
+		DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+		INT32 minScaleRel;
+		INT32 curScaleRel;
+		INT32 maxScaleRel;
+	};
+	struct WinDpiScaleSet {
+		DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+		INT32 scaleRel;
+	};
+
+	const std::wstring wDev = devName.toStdWString();
+	for (UINT32 i = 0; i < numPaths; ++i) {
+		DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+		srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+		srcName.header.size = sizeof(srcName);
+		srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+		srcName.header.id = paths[i].sourceInfo.id;
+		if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+		if (_wcsicmp(srcName.viewGdiDeviceName, wDev.c_str()) != 0) continue;
+
+		WinDpiScaleGet getReq{};
+		getReq.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+		getReq.header.size = sizeof(getReq);
+		getReq.header.adapterId = paths[i].sourceInfo.adapterId;
+		getReq.header.id = paths[i].sourceInfo.id;
+		if (DisplayConfigGetDeviceInfo(&getReq.header) != ERROR_SUCCESS) return false;
+
+		int curPct = 100;
+		for (QScreen* sc : QGuiApplication::screens()) {
+			if (sc && sc->name().compare(devName, Qt::CaseInsensitive) == 0) {
+				curPct = static_cast<int>(std::lround(sc->devicePixelRatio() * 100.0));
+				break;
+			}
+		}
+		int curIdx = 0;
+		int curDist = 9999;
+		for (int s = 0; s < kNumSteps; ++s) {
+			const int d = qAbs(kDpiSteps[s] - curPct);
+			if (d < curDist) { curDist = d; curIdx = s; }
+		}
+		const int recommendedIdx = curIdx - getReq.curScaleRel;
+		const INT32 desiredRel = qBound(getReq.minScaleRel, static_cast<INT32>(targetIdx - recommendedIdx), getReq.maxScaleRel);
+
+		WinDpiScaleSet setReq{};
+		setReq.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+		setReq.header.size = sizeof(setReq);
+		setReq.header.adapterId = paths[i].sourceInfo.adapterId;
+		setReq.header.id = paths[i].sourceInfo.id;
+		setReq.scaleRel = desiredRel;
+		return DisplayConfigSetDeviceInfo(&setReq.header) == ERROR_SUCCESS;
+	}
+	return false;
+}
+
 bool readRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD& outVal) {
 	HKEY hk = nullptr;
 	if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hk) != ERROR_SUCCESS || !hk) return false;
@@ -1362,6 +1509,8 @@ struct WinThermalSnapshot {
 
 WinThermalSnapshot queryWindowsThermalZones() {
 	WinThermalSnapshot out;
+	static QMutex s_pdhThermMutex;
+	QMutexLocker lk(&s_pdhThermMutex);
 	static PDH_HQUERY s_query = nullptr;
 	static PDH_HCOUNTER s_counter = nullptr;
 	static bool s_highPrec = true;
@@ -1441,9 +1590,142 @@ WinThermalSnapshot queryWindowsThermalZones() {
 struct NvmlUtil { unsigned int gpu; unsigned int memory; };
 struct NvmlMem { unsigned long long total; unsigned long long free; unsigned long long used; };
 
+struct DxgiAdapterInfo {
+	QString luidKey; // "0xHHHHHHHH_0xLLLLLLLL" lowercase
+	QString desc;
+	UINT vendorId = 0;
+	qint64 dedicatedMb = 0;
+};
+
+QList<DxgiAdapterInfo> queryDxgiAdaptersCached() {
+	static QMutex s_dxgiMutex;
+	static bool s_loaded = false;
+	static QList<DxgiAdapterInfo> s_cached;
+	QMutexLocker lk(&s_dxgiMutex);
+	if (s_loaded) return s_cached;
+	s_loaded = true;
+
+	HMODULE dxgiMod = LoadLibraryW(L"dxgi.dll");
+	if (!dxgiMod) return s_cached;
+	using FnCreateDxgiFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+	auto fnCreate = reinterpret_cast<FnCreateDxgiFactory1>(GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
+	if (fnCreate) {
+		IDXGIFactory1* factory = nullptr;
+		if (SUCCEEDED(fnCreate(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+			for (UINT i = 0; i < 8; ++i) {
+				IDXGIAdapter1* adapter = nullptr;
+				if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) break;
+				DXGI_ADAPTER_DESC1 desc{};
+				if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+					const QString name = QString::fromWCharArray(desc.Description).trimmed();
+					if (!name.isEmpty() && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+						DxgiAdapterInfo info;
+						info.luidKey = QStringLiteral("0x%1_0x%2")
+							.arg(static_cast<quint32>(desc.AdapterLuid.HighPart), 8, 16, QLatin1Char('0'))
+							.arg(static_cast<quint32>(desc.AdapterLuid.LowPart), 8, 16, QLatin1Char('0'))
+							.toLower();
+						info.desc = name;
+						info.vendorId = desc.VendorId;
+						info.dedicatedMb = static_cast<qint64>(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+						s_cached.append(info);
+					}
+				}
+				adapter->Release();
+			}
+			factory->Release();
+		}
+	}
+	FreeLibrary(dxgiMod);
+	return s_cached;
+}
+
+// Real Windows Task Manager GPU % algorithm via PDH `\GPU Engine(*)\Utilization Percentage`
+// Sums per (LUID, engtype) and returns max engine-type utilization (0..100) per adapter LUID.
+QHash<QString, int> queryWindowsGpuUtilByLuid() {
+	QHash<QString, int> utilByLuid;
+	static QMutex s_gpuPdhMutex;
+	QMutexLocker lk(&s_gpuPdhMutex);
+	static PDH_HQUERY s_q = nullptr;
+	static PDH_HCOUNTER s_c = nullptr;
+	static bool s_initTried = false;
+	static bool s_hasBaseline = false;
+
+	if (!s_initTried) {
+		s_initTried = true;
+		if (PdhOpenQueryW(nullptr, 0, &s_q) == ERROR_SUCCESS && s_q) {
+			if (PdhAddEnglishCounterW(s_q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &s_c) != ERROR_SUCCESS) {
+				PdhCloseQuery(s_q);
+				s_q = nullptr;
+				s_c = nullptr;
+			}
+		}
+	}
+	if (!s_q || !s_c) return utilByLuid;
+	if (PdhCollectQueryData(s_q) != ERROR_SUCCESS) return utilByLuid;
+	if (!s_hasBaseline) {
+		s_hasBaseline = true;
+		return utilByLuid;
+	}
+
+	DWORD bufSize = 0, itemCount = 0;
+	PDH_STATUS st = PdhGetFormattedCounterArrayW(s_c, PDH_FMT_DOUBLE, &bufSize, &itemCount, nullptr);
+	if (st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || bufSize == 0 || itemCount == 0) return utilByLuid;
+
+	QByteArray buf(static_cast<int>(bufSize), '\0');
+	auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
+	if (PdhGetFormattedCounterArrayW(s_c, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) != ERROR_SUCCESS) {
+		return utilByLuid;
+	}
+
+	static const QRegularExpression kLuidEngRx(
+		QStringLiteral("luid_(0x[0-9a-fA-F]+_0x[0-9a-fA-F]+).*?engtype_([^_\\s]+)"),
+		QRegularExpression::CaseInsensitiveOption);
+	QHash<QString, double> perLuidEng;
+	for (DWORD i = 0; i < itemCount; ++i) {
+		if (items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+		const double v = items[i].FmtValue.doubleValue;
+		if (v <= 0.0 || !items[i].szName) continue;
+		const QString inst = QString::fromWCharArray(items[i].szName);
+		const QRegularExpressionMatch m = kLuidEngRx.match(inst);
+		if (!m.hasMatch()) continue;
+		const QString luid = m.captured(1).toLower();
+		const QString eng = m.captured(2).toLower();
+		const QString key = luid + QLatin1Char('|') + eng;
+		perLuidEng[key] = perLuidEng.value(key, 0.0) + v;
+	}
+	for (auto it = perLuidEng.constBegin(); it != perLuidEng.constEnd(); ++it) {
+		const int sep = it.key().indexOf(QLatin1Char('|'));
+		if (sep <= 0) continue;
+		const QString luid = it.key().left(sep);
+		const int pct = qBound(0, static_cast<int>(std::lround(it.value())), 100);
+		if (pct > utilByLuid.value(luid, 0)) {
+			utilByLuid.insert(luid, pct);
+		}
+	}
+	return utilByLuid;
+}
+
 QJsonArray queryWindowsGpusJson(const WinThermalSnapshot& therm) {
 	QJsonArray gpusArr;
 	QSet<QString> seenNames;
+	const QList<DxgiAdapterInfo> dxgiAdapters = queryDxgiAdaptersCached();
+	const QHash<QString, int> pdhUtilByLuid = queryWindowsGpuUtilByLuid();
+	auto lookupPdhUtil = [&](const QString& gname, const QString& vendor) -> int {
+		const QString low = gname.toLower();
+		for (const auto& ad : dxgiAdapters) {
+			if (ad.desc.toLower() == low || ad.desc.toLower().contains(low) || low.contains(ad.desc.toLower())) {
+				return pdhUtilByLuid.value(ad.luidKey, 0);
+			}
+		}
+		for (const auto& ad : dxgiAdapters) {
+			if ((vendor == QStringLiteral("intel") && ad.vendorId == 0x8086)
+			    || (vendor == QStringLiteral("amd") && ad.vendorId == 0x1002)
+			    || (vendor == QStringLiteral("nvidia") && ad.vendorId == 0x10DE)) {
+				return pdhUtilByLuid.value(ad.luidKey, 0);
+			}
+		}
+		return 0;
+	};
 
 	// 1. Dynamic NVIDIA NVML (discrete GPUs first, Optimus D3cold sleep-aware!)
 	HMODULE nvml = LoadLibraryW(L"nvml.dll");
@@ -1531,7 +1813,7 @@ QJsonArray queryWindowsGpusJson(const WinThermalSnapshot& therm) {
 		go.insert(QStringLiteral("vendor"), vendor);
 		go.insert(QStringLiteral("kind"), integrated ? QStringLiteral("integrated") : QStringLiteral("discrete"));
 		go.insert(QStringLiteral("asleep"), false);
-		go.insert(QStringLiteral("util"), 0);
+		go.insert(QStringLiteral("util"), lookupPdhUtil(gname, vendor));
 		if (therm.hasGpu) {
 			go.insert(QStringLiteral("temp_c"), static_cast<int>(std::lround(therm.gpuC)));
 		} else if (integrated && therm.hasCpu) {
@@ -3167,6 +3449,23 @@ void ScreencopyView::captureFrame() {
 	if (!ok || !rawH) return;
 	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(rawH));
 	if (!IsWindow(hwnd) || IsIconic(hwnd)) return;
+	// Privacy & security: never capture live window thumbnails while session is locked or
+	// when an application opted into WDA_MONITOR / WDA_EXCLUDEFROMCAPTURE (password managers, DRM, banking).
+	if (isWindowsSessionLocked()) {
+		if (!m_frame.isNull()) {
+			m_frame = QImage();
+			emit hasContentChanged();
+		}
+		return;
+	}
+	DWORD affinity = 0;
+	if (GetWindowDisplayAffinity(hwnd, &affinity) && affinity != WDA_NONE) {
+		if (!m_frame.isNull()) {
+			m_frame = QImage();
+			emit hasContentChanged();
+		}
+		return;
+	}
 
 	RECT rc{};
 	if (!GetWindowRect(hwnd, &rc)) return;
@@ -4455,7 +4754,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		if (joined.contains(QStringLiteral("device disconnect"))) {
 			const QString target = effCmd.value(3);
 			const QString friendly = resolveWinAdapterFriendlyByIfIndex(target);
-			if (!friendly.isEmpty()) {
+			if (!friendly.isEmpty() && isSafeWinAdapterName(friendly)) {
 				const bool ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
 				                                  { QStringLiteral("interface"), QStringLiteral("set"),
 				                                    QStringLiteral("interface"), QStringLiteral("name=") + friendly,
@@ -4470,7 +4769,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		if (joined.contains(QStringLiteral("device connect"))) {
 			const QString target = effCmd.value(3);
 			const QString friendly = resolveWinAdapterFriendlyByIfIndex(target);
-			if (!friendly.isEmpty()) {
+			if (!friendly.isEmpty() && isSafeWinAdapterName(friendly)) {
 				const bool ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
 				                                  { QStringLiteral("interface"), QStringLiteral("set"),
 				                                    QStringLiteral("interface"), QStringLiteral("name=") + friendly,
@@ -4501,10 +4800,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		QPointer<QsProcess> self(this);
 		emit started();
 		QThreadPool::globalInstance()->start([self, ssid]() {
-			QProcess p;
-			p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) { ca->flags |= CREATE_NO_WINDOW; });
-			p.start(QStringLiteral("netsh.exe"), { QStringLiteral("wlan"), QStringLiteral("connect"), QStringLiteral("name=") + ssid });
-			const bool ok = p.waitForFinished(3000) && p.exitCode() == 0;
+			const bool ok = connectWinWifiBySsid(ssid);
 			QMetaObject::invokeMethod(qGuiApp, [self, ok]() {
 				if (!self || !self->running()) return;
 				self->emitStdoutBytes(QByteArray(), true);
@@ -4785,6 +5081,35 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		}
 		if (sub == QStringLiteral("set") && m_command.size() >= 4) {
 			const QString dev = m_command[2];
+			const int scaleIdx = m_command.indexOf(QStringLiteral("--scale"));
+			if (scaleIdx >= 0 && scaleIdx + 1 < m_command.size()) {
+				bool okS = false;
+				const double scaleVal = m_command[scaleIdx + 1].toDouble(&okS);
+				if (okS && scaleVal >= 1.0 && scaleVal <= 5.0) {
+					setWinDisplayDpiScale(dev, scaleVal);
+				}
+			}
+			const int rotIdx = m_command.indexOf(QStringLiteral("--rotate"));
+			if (rotIdx >= 0 && rotIdx + 1 < m_command.size()) {
+				const int deg = m_command[rotIdx + 1].toInt();
+				DWORD newOri = DMDO_DEFAULT;
+				if (deg == 90) newOri = DMDO_90;
+				else if (deg == 180) newOri = DMDO_180;
+				else if (deg == 270) newOri = DMDO_270;
+				std::wstring wdev = dev.toStdWString();
+				DEVMODEW cur{};
+				cur.dmSize = sizeof(cur);
+				if (EnumDisplaySettingsW(wdev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) {
+					const bool curPort = (cur.dmDisplayOrientation == DMDO_90 || cur.dmDisplayOrientation == DMDO_270);
+					const bool newPort = (newOri == DMDO_90 || newOri == DMDO_270);
+					if (curPort != newPort) {
+						std::swap(cur.dmPelsWidth, cur.dmPelsHeight);
+					}
+					cur.dmDisplayOrientation = newOri;
+					cur.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+					ChangeDisplaySettingsExW(wdev.c_str(), &cur, nullptr, CDS_UPDATEREGISTRY, nullptr);
+				}
+			}
 			const int modeIdx = m_command.indexOf(QStringLiteral("--mode"));
 			if (modeIdx >= 0 && modeIdx + 1 < m_command.size()) {
 				const QRegularExpression re(QStringLiteral("^(\\d+)x(\\d+)(?:@(\\d+))?$"));
@@ -5695,10 +6020,42 @@ DesktopAction::DesktopAction(const QString& id, const QString& name, const QStri
                              const QString& mode, const QString& icon, QObject* parent)
 	: QObject(parent), m_id(id), m_name(name), m_target(target), m_mode(mode), m_icon(icon) {}
 
+static bool isSafeLocalRunAsTarget(const QString& rawTarget) {
+#ifdef _WIN32
+	QString resolved = rawTarget.trimmed();
+	if (resolved.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)) {
+		const QString exe = resolveShortcutTargetExe(resolved);
+		if (exe.isEmpty()) return false;
+		resolved = exe;
+	}
+	if (resolved.size() < 4) return false;
+	// Reject UNC paths (`\\server\share`), extended/device paths (`\\?\`, `\\.\`), and non-local drive roots
+	if (resolved.startsWith(QStringLiteral("\\\\")) || resolved.startsWith(QStringLiteral("//"))) return false;
+	if (!resolved[0].isLetter() || resolved[1] != QLatin1Char(':')
+	    || (resolved[2] != QLatin1Char('\\') && resolved[2] != QLatin1Char('/'))) {
+		return false;
+	}
+	const QFileInfo fi(resolved);
+	if (!fi.exists() || !fi.isFile() || fi.isSymLink()) return false;
+	const QString canon = QDir::toNativeSeparators(fi.canonicalFilePath());
+	if (canon.isEmpty() || canon.startsWith(QStringLiteral("\\\\"))) return false;
+	// Block elevating binaries dropped into %TEMP%
+	const QString tempRoot = QDir::toNativeSeparators(QFileInfo(QDir::tempPath()).canonicalFilePath());
+	if (!tempRoot.isEmpty() && canon.startsWith(tempRoot, Qt::CaseInsensitive)) return false;
+	const DWORD attr = GetFileAttributesW(canon.toStdWString().c_str());
+	if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+	return true;
+#else
+	Q_UNUSED(rawTarget);
+	return false;
+#endif
+}
+
 void DesktopAction::execute() const {
 	if (m_target.isEmpty()) return;
 #ifdef _WIN32
 	if (m_mode == QStringLiteral("runas")) {
+		if (!isSafeLocalRunAsTarget(m_target)) return;
 		const std::wstring wtarget = m_target.toStdWString();
 		ShellExecuteW(nullptr, L"runas", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 		return;
@@ -5795,10 +6152,13 @@ void DesktopEntry::execute() const {
 		std::wstring wtarget = m_target.toStdWString();
 		ShellExecuteW(nullptr, L"open", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	} else {
-		const int sp = m_target.indexOf(QLatin1Char(' '));
-		const std::wstring wfile = m_target.left(sp).toStdWString();
-		const std::wstring wargs = m_target.mid(sp + 1).trimmed().toStdWString();
-		ShellExecuteW(nullptr, L"open", wfile.c_str(), wargs.c_str(), nullptr, SW_SHOWNORMAL);
+		const QStringList parts = QProcess::splitCommand(m_target);
+		if (!parts.isEmpty()) {
+			const std::wstring wfile = parts.first().toStdWString();
+			const QString rest = parts.size() > 1 ? parts.mid(1).join(QLatin1Char(' ')) : QString();
+			const std::wstring wargs = rest.toStdWString();
+			ShellExecuteW(nullptr, L"open", wfile.c_str(), rest.isEmpty() ? nullptr : wargs.c_str(), nullptr, SW_SHOWNORMAL);
+		}
 	}
 #endif
 }
@@ -6686,6 +7046,110 @@ void QsIconImage::paint(QPainter* painter) {
 // ============================================================================
 QsIpcServer::QsIpcServer(QObject* parent) : QObject(parent) {}
 
+#ifdef _WIN32
+static bool isTokenAuthorizedForIpc(HANDLE hClientTok) {
+	constexpr DWORD kMediumIntegrityRid = 0x00002000UL;
+	if (!hClientTok) return false;
+
+	// 1. Block AppContainer / UWP sandboxed clients even under the same user SID
+	DWORD isAppContainer = 0;
+	DWORD len = 0;
+	if (GetTokenInformation(hClientTok, TokenIsAppContainer, &isAppContainer, sizeof(isAppContainer), &len)
+	    && isAppContainer != 0) {
+		return false;
+	}
+
+	// 2. Require >= Medium Mandatory Integrity Level (blocks Low-IL / browser renderer sandboxes)
+	len = 0;
+	GetTokenInformation(hClientTok, TokenIntegrityLevel, nullptr, 0, &len);
+	if (len == 0) return false;
+	QByteArray ilBuf(static_cast<int>(len), '\0');
+	if (!GetTokenInformation(hClientTok, TokenIntegrityLevel, ilBuf.data(), len, &len)) return false;
+	auto* pLabel = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(ilBuf.data());
+	if (!pLabel || !pLabel->Label.Sid) return false;
+	const PUCHAR pCount = GetSidSubAuthorityCount(pLabel->Label.Sid);
+	if (!pCount || *pCount == 0) return false;
+	const DWORD clientRid = *GetSidSubAuthority(pLabel->Label.Sid, static_cast<DWORD>(*pCount - 1));
+	if (clientRid < kMediumIntegrityRid) return false;
+
+	// 3. Compare against our own process token (same user SID; if self is elevated, refuse unelevated clients!)
+	HANDLE hSelfTok = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hSelfTok) || !hSelfTok) return false;
+	auto closeSelf = qScopeGuard([hSelfTok]() { CloseHandle(hSelfTok); });
+
+	DWORD selfUserLen = 0, cliUserLen = 0;
+	GetTokenInformation(hSelfTok, TokenUser, nullptr, 0, &selfUserLen);
+	GetTokenInformation(hClientTok, TokenUser, nullptr, 0, &cliUserLen);
+	if (selfUserLen == 0 || cliUserLen == 0) return false;
+	QByteArray selfUserBuf(static_cast<int>(selfUserLen), '\0');
+	QByteArray cliUserBuf(static_cast<int>(cliUserLen), '\0');
+	if (!GetTokenInformation(hSelfTok, TokenUser, selfUserBuf.data(), selfUserLen, &selfUserLen)
+	    || !GetTokenInformation(hClientTok, TokenUser, cliUserBuf.data(), cliUserLen, &cliUserLen)) {
+		return false;
+	}
+	auto* selfUser = reinterpret_cast<TOKEN_USER*>(selfUserBuf.data());
+	auto* cliUser = reinterpret_cast<TOKEN_USER*>(cliUserBuf.data());
+	if (!EqualSid(selfUser->User.Sid, cliUser->User.Sid)) return false;
+
+	TOKEN_ELEVATION selfElev{}, cliElev{};
+	DWORD eLen = 0;
+	const bool selfIsElev = GetTokenInformation(hSelfTok, TokenElevation, &selfElev, sizeof(selfElev), &eLen)
+	                        && selfElev.TokenIsElevated != 0;
+	const bool cliIsElev = GetTokenInformation(hClientTok, TokenElevation, &cliElev, sizeof(cliElev), &eLen)
+	                       && cliElev.TokenIsElevated != 0;
+	if (selfIsElev && !cliIsElev) return false;
+
+	return true;
+}
+
+static bool isAuthorizedWinIpcSocket(QLocalSocket* sock) {
+	if (!sock) return false;
+	HANDLE hPipe = reinterpret_cast<HANDLE>(sock->socketDescriptor());
+	if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return false;
+
+	// Preferred path: impersonate connected pipe client (works for Low, Medium, and High-IL clients alike)
+	if (ImpersonateNamedPipeClient(hPipe)) {
+		HANDLE hClientTok = nullptr;
+		const BOOL gotTok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hClientTok);
+		RevertToSelf();
+		if (gotTok && hClientTok) {
+			const bool ok = isTokenAuthorizedForIpc(hClientTok);
+			CloseHandle(hClientTok);
+			return ok;
+		}
+	}
+
+	// Fallback: inspect connecting client process token directly
+	ULONG clientPid = 0;
+	if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) return false;
+	if (clientPid == GetCurrentProcessId()) return true;
+	HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientPid);
+	if (!hProc) {
+		// If we are unelevated (Medium IL) and OpenProcess failed with ACCESS_DENIED, the peer has higher privilege (High IL).
+		// If we are elevated, never allow an unverified peer.
+		if (GetLastError() == ERROR_ACCESS_DENIED) {
+			HANDLE hSelf = nullptr;
+			bool selfElev = true;
+			if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hSelf) && hSelf) {
+				TOKEN_ELEVATION ev{};
+				DWORD len = 0;
+				selfElev = GetTokenInformation(hSelf, TokenElevation, &ev, sizeof(ev), &len) && ev.TokenIsElevated != 0;
+				CloseHandle(hSelf);
+			}
+			return !selfElev;
+		}
+		return false;
+	}
+	HANDLE hClientTok = nullptr;
+	const BOOL gotTok = OpenProcessToken(hProc, TOKEN_QUERY, &hClientTok);
+	CloseHandle(hProc);
+	if (!gotTok || !hClientTok) return false;
+	const bool ok = isTokenAuthorizedForIpc(hClientTok);
+	CloseHandle(hClientTok);
+	return ok;
+}
+#endif
+
 void QsIpcServer::start(const QString& pipeName) {
 	QLocalServer::removeServer(pipeName);
 	// Restrict named pipe access strictly to the current user (blocks other local users & remote SMB clients)
@@ -6694,7 +7158,15 @@ void QsIpcServer::start(const QString& pipeName) {
 	connect(&m_server, &QLocalServer::newConnection, this, [this]() {
 		while (auto* sock = m_server.nextPendingConnection()) {
 			connect(sock, &QLocalSocket::readyRead, sock, [sock]() {
-				auto line = sock->readLine().trimmed();
+#ifdef _WIN32
+				if (!isAuthorizedWinIpcSocket(sock)) {
+					sock->write("{\"ok\":false,\"result\":\"unauthorized\"}\n");
+					sock->flush();
+					sock->disconnectFromServer();
+					return;
+				}
+#endif
+				auto line = sock->readLine(65536).trimmed();
 				auto doc = QJsonDocument::fromJson(line).object();
 				QString target = doc.value(QStringLiteral("target")).toString();
 				QString fn = doc.value(QStringLiteral("fn")).toString();
@@ -6810,23 +7282,73 @@ void registerQmlModules(QQmlEngine& engine) {
 	qmlRegisterSingletonInstance("Quickshell.Bluetooth", 1, 0, "Bluetooth", bt);
 }
 
+static bool isWinReparsePoint(const QString& path) {
+#ifdef _WIN32
+	const DWORD attr = GetFileAttributesW(QDir::toNativeSeparators(path).toStdWString().c_str());
+	return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+#else
+	Q_UNUSED(path);
+	return false;
+#endif
+}
+
 QString prepareQsImportMirror(const QString& rootQmlDir) {
-	const QString base = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-		+ QStringLiteral("/obuntu-quickshell-imports");
+	// Store the QML import mirror inside private `%LOCALAPPDATA%\Obuntu\runtime\qml-<pid>`
+	// instead of shared/predictable `%TEMP%\obuntu-quickshell-imports` (mitigates TOCTOU/junction tampering).
+	QString runtimeRoot = obuntuRootDir() + QStringLiteral("\\runtime");
+	if (obuntuRootDir().isEmpty()) {
+		runtimeRoot = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/runtime");
+	}
+	QDir().mkpath(runtimeRoot);
+	if (isWinReparsePoint(runtimeRoot)) {
+		return rootQmlDir;
+	}
+
+	// Garbage-collect stale `qml-*` directories left behind by terminated quickshell PIDs
+	const qint64 selfPid = QCoreApplication::applicationPid();
+	QDir rtDir(runtimeRoot);
+	for (const QFileInfo& ent : rtDir.entryInfoList({ QStringLiteral("qml-*") }, QDir::Dirs | QDir::NoDotAndDotDot)) {
+		if (isWinReparsePoint(ent.absoluteFilePath())) continue;
+		bool okPid = false;
+		const qint64 pid = ent.fileName().mid(4).toLongLong(&okPid);
+		if (!okPid || pid == selfPid) continue;
+		bool alive = false;
+#ifdef _WIN32
+		HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+		if (hProc) {
+			DWORD code = 0;
+			alive = (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE);
+			CloseHandle(hProc);
+		}
+#endif
+		if (!alive) {
+			QDir(ent.absoluteFilePath()).removeRecursively();
+		}
+	}
+
+	const QString base = runtimeRoot + QStringLiteral("/qml-%1").arg(selfPid);
 	const QString qsRoot = base + QStringLiteral("/qs");
-	QDir(qsRoot).removeRecursively();
+	if (!isWinReparsePoint(base)) {
+		QDir(base).removeRecursively();
+	}
 	QDir().mkpath(qsRoot);
+	if (isWinReparsePoint(base) || isWinReparsePoint(qsRoot)) {
+		return rootQmlDir;
+	}
 
 	QDir srcRoot(rootQmlDir);
 	QDirIterator it(rootQmlDir, QDir::Files, QDirIterator::Subdirectories);
 	QSet<QString> dirs;
 	while (it.hasNext()) {
 		const QString srcPath = it.next();
+		if (isWinReparsePoint(srcPath)) continue;
 		const QString rel = srcRoot.relativeFilePath(srcPath);
 		const QString dstPath = qsRoot + QLatin1Char('/') + rel;
-		QDir().mkpath(QFileInfo(dstPath).absolutePath());
+		const QString dstDir = QFileInfo(dstPath).absolutePath();
+		QDir().mkpath(dstDir);
+		if (isWinReparsePoint(dstDir)) continue;
 		QFile::copy(srcPath, dstPath);
-		dirs.insert(QFileInfo(dstPath).absolutePath());
+		dirs.insert(dstDir);
 	}
 
 	for (const QString& d : dirs) {
