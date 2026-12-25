@@ -370,6 +370,39 @@ QByteArray buildWinNmcliDevices(bool withState) {
 		}
 		WlanCloseHandle(hClient, nullptr);
 	}
+	// Also list physical Ethernet adapters so NetworkSection -> Wired tab & SpeedButton match `ns.cur.dev`
+	ULONG bufLen = 32768;
+	QByteArray buf(static_cast<int>(bufLen), '\0');
+	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(static_cast<int>(bufLen));
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	}
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == NO_ERROR) {
+		for (const auto* a = addrs; a != nullptr; a = a->Next) {
+			if (a->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+			const QString friendly = a->FriendlyName ? QString::fromWCharArray(a->FriendlyName) : QStringLiteral("Ethernet");
+			const QString desc = a->Description ? QString::fromWCharArray(a->Description) : QString();
+			const QString low = (friendly + QLatin1Char(' ') + desc).toLower();
+			if (low.contains(QStringLiteral("vethernet")) || low.contains(QStringLiteral("wsl"))
+			    || low.contains(QStringLiteral("virtual")) || low.contains(QStringLiteral("hyper-v"))
+			    || low.contains(QStringLiteral("tailscale")) || low.contains(QStringLiteral("bluetooth"))
+			    || low.contains(QStringLiteral("loopback")) || low.contains(QStringLiteral("tap-windows"))) {
+				continue;
+			}
+			const QString dev = QString::number(a->IfIndex);
+			if (!withState) {
+				out.append((dev + QStringLiteral(":ethernet\n")).toUtf8());
+			} else {
+				const QString st = (a->OperStatus == IfOperStatusUp) ? QStringLiteral("connected")
+				                                                     : QStringLiteral("unavailable");
+				out.append(QStringLiteral("%1:ethernet:%2:%3\n")
+				               .arg(dev, st, escapeNmcliTerse(friendly))
+				               .toUtf8());
+			}
+		}
+	}
 	return out;
 }
 
@@ -665,19 +698,48 @@ QString formatSockaddrIp(const SOCKADDR* sa) {
 
 void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp);
 
+QStringList readWinStaticDnsForAdapter(const char* adapterGuid) {
+	QStringList out;
+	if (!adapterGuid || !adapterGuid[0]) return out;
+	const QString guid = QString::fromLatin1(adapterGuid);
+	const QStringList subkeys = {
+		QStringLiteral("SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\") + guid,
+		QStringLiteral("SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\") + guid,
+	};
+	for (const QString& sub : subkeys) {
+		HKEY hKey = nullptr;
+		std::wstring wsub = sub.toStdWString();
+		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS && hKey) {
+			wchar_t val[1024] = {};
+			DWORD cb = sizeof(val);
+			DWORD type = 0;
+			if (RegQueryValueExW(hKey, L"NameServer", nullptr, &type, reinterpret_cast<LPBYTE>(val), &cb) == ERROR_SUCCESS
+			    && (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != L'\0') {
+				const QString raw = QString::fromWCharArray(val);
+				const QStringList parts = raw.split(QRegularExpression(QStringLiteral("[\\s,;]+")), Qt::SkipEmptyParts);
+				for (const QString& p : parts) {
+					if (!out.contains(p)) out.append(p);
+				}
+			}
+			RegCloseKey(hKey);
+		}
+	}
+	return out;
+}
+
 QByteArray buildWinNetInfoActiveJson() {
 	QJsonObject out;
 	out.insert(QStringLiteral("ok"), false);
 
-	ULONG bufLen = 32768;
+	ULONG bufLen = 65536;
 	QByteArray buf(static_cast<int>(bufLen), '\0');
 	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
 	const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
-	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+	if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
 		buf.resize(static_cast<int>(bufLen));
 		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
 	}
-	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) != NO_ERROR) {
+	if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &bufLen) != NO_ERROR) {
 		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
 	}
 
@@ -690,7 +752,8 @@ QByteArray buildWinNetInfoActiveJson() {
 		const QString low = (friendly + QLatin1Char(' ') + desc).toLower();
 		if (low.contains(QStringLiteral("vethernet")) || low.contains(QStringLiteral("wsl"))
 		    || low.contains(QStringLiteral("virtual")) || low.contains(QStringLiteral("hyper-v"))
-		    || low.contains(QStringLiteral("tailscale")) || low.contains(QStringLiteral("bluetooth"))) {
+		    || low.contains(QStringLiteral("tailscale")) || low.contains(QStringLiteral("bluetooth"))
+		    || low.contains(QStringLiteral("loopback")) || low.contains(QStringLiteral("tap-windows"))) {
 			continue;
 		}
 		if (!a->FirstUnicastAddress) continue;
@@ -709,6 +772,12 @@ QByteArray buildWinNetInfoActiveJson() {
 			break;
 		}
 	}
+	if (ip.isEmpty()) {
+		for (auto* u = best->FirstUnicastAddress; u; u = u->Next) {
+			ip = formatSockaddrIp(u->Address.lpSockaddr);
+			if (!ip.isEmpty()) break;
+		}
+	}
 	QString gw;
 	for (auto* g = best->FirstGatewayAddress; g; g = g->Next) {
 		if (g->Address.lpSockaddr && g->Address.lpSockaddr->sa_family == AF_INET) {
@@ -716,22 +785,50 @@ QByteArray buildWinNetInfoActiveJson() {
 			break;
 		}
 	}
+	if (gw.isEmpty()) {
+		for (auto* g = best->FirstGatewayAddress; g; g = g->Next) {
+			gw = formatSockaddrIp(g->Address.lpSockaddr);
+			if (!gw.isEmpty()) break;
+		}
+	}
+
 	QStringList dnsServers;
 	for (auto* d = best->FirstDnsServerAddress; d; d = d->Next) {
 		const QString s = formatSockaddrIp(d->Address.lpSockaddr);
-		if (!s.isEmpty() && !dnsServers.contains(s)) dnsServers.append(s);
+		// Skip Windows' synthetic fec0:0:0:ffff::* site-local placeholder DNS entries
+		if (!s.isEmpty() && !s.startsWith(QStringLiteral("fec0:0:0:ffff:"), Qt::CaseInsensitive)
+		    && !dnsServers.contains(s)) {
+			dnsServers.append(s);
+		}
 	}
-	QString dnsMode = QStringLiteral("auto");
-	if (dnsServers.contains(QStringLiteral("1.1.1.1")) || dnsServers.contains(QStringLiteral("1.0.0.1"))) {
-		dnsMode = QStringLiteral("cloudflare");
-	} else if (dnsServers.contains(QStringLiteral("8.8.8.8")) || dnsServers.contains(QStringLiteral("8.8.4.4"))) {
-		dnsMode = QStringLiteral("google");
-	} else if (dnsServers.contains(QStringLiteral("9.9.9.9"))) {
-		dnsMode = QStringLiteral("quad9");
+	const QStringList staticDns = readWinStaticDnsForAdapter(best->AdapterName);
+	if (!staticDns.isEmpty()) {
+		for (const QString& s : staticDns) {
+			if (!dnsServers.contains(s)) dnsServers.append(s);
+		}
 	}
 
-	QString label = (best->IfType == IF_TYPE_IEEE80211) ? QStringLiteral("Wi-Fi") : QStringLiteral("Wired");
-	if (best->IfType == IF_TYPE_IEEE80211) {
+	QString dnsMode = QStringLiteral("auto");
+	if (!staticDns.isEmpty()) {
+		if (staticDns.contains(QStringLiteral("1.1.1.1")) || staticDns.contains(QStringLiteral("1.0.0.1"))
+		    || staticDns.contains(QStringLiteral("2606:4700:4700::1111"))) {
+			dnsMode = QStringLiteral("cloudflare");
+		} else if (staticDns.contains(QStringLiteral("8.8.8.8")) || staticDns.contains(QStringLiteral("8.8.4.4"))
+		           || staticDns.contains(QStringLiteral("2001:4860:4860::8888"))) {
+			dnsMode = QStringLiteral("google");
+		} else if (staticDns.contains(QStringLiteral("9.9.9.9")) || staticDns.contains(QStringLiteral("149.112.112.112"))
+		           || staticDns.contains(QStringLiteral("2620:fe::fe"))) {
+			dnsMode = QStringLiteral("quad9");
+		} else {
+			dnsMode = QStringLiteral("custom");
+		}
+	}
+
+	const bool isWifi = (best->IfType == IF_TYPE_IEEE80211);
+	const QString friendlyName = best->FriendlyName ? QString::fromWCharArray(best->FriendlyName)
+	                                                : (isWifi ? QStringLiteral("Wi-Fi") : QStringLiteral("Ethernet"));
+	QString label = isWifi ? QStringLiteral("Wi-Fi") : QStringLiteral("Wired");
+	if (isWifi) {
 		QString netName, tsUnused;
 		bool vpnUnused = false;
 		queryWindowsNetwork(netName, tsUnused, vpnUnused);
@@ -740,19 +837,25 @@ QByteArray buildWinNetInfoActiveJson() {
 		}
 	}
 	QString speed;
-	if (best->TransmitLinkSpeed > 0 && best->TransmitLinkSpeed < (1ULL << 50)) {
-		const double mbps = static_cast<double>(best->TransmitLinkSpeed) / 1e6;
+	const ULONG64 linkBps = (best->TransmitLinkSpeed > 0 && best->TransmitLinkSpeed < (1ULL << 50))
+	                            ? best->TransmitLinkSpeed
+	                            : ((best->ReceiveLinkSpeed > 0 && best->ReceiveLinkSpeed < (1ULL << 50))
+	                                   ? best->ReceiveLinkSpeed : 0ULL);
+	if (linkBps > 0) {
+		const double mbps = static_cast<double>(linkBps) / 1e6;
 		if (mbps >= 1000.0) speed = QStringLiteral("%1 Gbps").arg(mbps / 1000.0, 0, 'f', 1);
 		else speed = QStringLiteral("%1 Mbps").arg(static_cast<int>(std::lround(mbps)));
 	}
 
 	QJsonArray dnsArr;
-	for (const QString& s : dnsServers) dnsArr.append(s);
+	for (const QString& s : (staticDns.isEmpty() ? dnsServers : staticDns)) dnsArr.append(s);
 	QJsonObject dnsObj;
 	dnsObj.insert(QStringLiteral("mode"), dnsMode);
 	dnsObj.insert(QStringLiteral("servers"), dnsArr);
 
 	out.insert(QStringLiteral("ok"), true);
+	out.insert(QStringLiteral("kind"), isWifi ? QStringLiteral("wifi") : QStringLiteral("ethernet"));
+	out.insert(QStringLiteral("uuid"), friendlyName);
 	out.insert(QStringLiteral("dev"), QString::number(best->IfIndex));
 	out.insert(QStringLiteral("label"), label);
 	out.insert(QStringLiteral("speed"), speed);
@@ -760,6 +863,190 @@ QByteArray buildWinNetInfoActiveJson() {
 	out.insert(QStringLiteral("gateway"), gw);
 	out.insert(QStringLiteral("dns"), dnsObj);
 	return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+}
+
+bool runHiddenToolSync(const QString& exe, const QStringList& args, int timeoutMs,
+                       QString* outText = nullptr, int* outCode = nullptr) {
+	QProcess p;
+	p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) {
+		ca->flags |= CREATE_NO_WINDOW;
+	});
+	p.setProcessChannelMode(QProcess::MergedChannels);
+	p.start(exe, args);
+	if (!p.waitForStarted(3000) || !p.waitForFinished(timeoutMs)) {
+		p.kill();
+		if (outCode) *outCode = -1;
+		return false;
+	}
+	const int code = p.exitCode();
+	if (outCode) *outCode = code;
+	if (outText) *outText = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+	return code == 0;
+}
+
+QByteArray runWinSetDnsJson(const QString& ifaceName, const QString& mode, const QStringList& customServers) {
+	QJsonObject out;
+	if (ifaceName.trimmed().isEmpty()) {
+		out.insert(QStringLiteral("ok"), false);
+		out.insert(QStringLiteral("error"), QStringLiteral("No active network adapter found."));
+		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+	}
+	const QString nameArg = QStringLiteral("name=") + ifaceName;
+	QStringList v4;
+	QStringList v6;
+	bool isAuto = false;
+
+	if (mode == QStringLiteral("auto")) {
+		isAuto = true;
+	} else if (mode == QStringLiteral("cloudflare")) {
+		v4 = { QStringLiteral("1.1.1.1"), QStringLiteral("1.0.0.1") };
+		v6 = { QStringLiteral("2606:4700:4700::1111"), QStringLiteral("2606:4700:4700::1001") };
+	} else if (mode == QStringLiteral("google")) {
+		v4 = { QStringLiteral("8.8.8.8"), QStringLiteral("8.8.4.4") };
+		v6 = { QStringLiteral("2001:4860:4860::8888"), QStringLiteral("2001:4860:4860::8844") };
+	} else if (mode == QStringLiteral("quad9")) {
+		v4 = { QStringLiteral("9.9.9.9"), QStringLiteral("149.112.112.112") };
+		v6 = { QStringLiteral("2620:fe::fe"), QStringLiteral("2620:fe::9") };
+	} else if (mode == QStringLiteral("custom")) {
+		for (const QString& raw : customServers) {
+			const QString s = raw.trimmed();
+			if (s.isEmpty()) continue;
+			in_addr a4{};
+			in6_addr a6{};
+			const QByteArray latin = s.toLatin1();
+			if (inet_pton(AF_INET, latin.constData(), &a4) == 1) {
+				if (!v4.contains(s)) v4.append(s);
+			} else if (inet_pton(AF_INET6, latin.constData(), &a6) == 1) {
+				if (!v6.contains(s)) v6.append(s);
+			} else {
+				out.insert(QStringLiteral("ok"), false);
+				out.insert(QStringLiteral("error"), QStringLiteral("Invalid DNS IP address: ") + s);
+				return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+			}
+		}
+		if (v4.isEmpty() && v6.isEmpty()) {
+			out.insert(QStringLiteral("ok"), false);
+			out.insert(QStringLiteral("error"), QStringLiteral("Enter at least one IPv4 or IPv6 DNS server."));
+			return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+		}
+	} else {
+		out.insert(QStringLiteral("ok"), false);
+		out.insert(QStringLiteral("error"), QStringLiteral("Unknown DNS mode: ") + mode);
+		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+	}
+
+	QString errMsg;
+	bool ok = false;
+	if (isAuto) {
+		ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
+		                       { QStringLiteral("interface"), QStringLiteral("ipv4"), QStringLiteral("set"),
+		                         QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=dhcp") },
+		                       6000, &errMsg);
+		runHiddenToolSync(QStringLiteral("netsh.exe"),
+		                  { QStringLiteral("interface"), QStringLiteral("ipv6"), QStringLiteral("set"),
+		                    QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=dhcp") },
+		                  6000);
+	} else {
+		if (!v4.isEmpty()) {
+			ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
+			                       { QStringLiteral("interface"), QStringLiteral("ipv4"), QStringLiteral("set"),
+			                         QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=static"),
+			                         QStringLiteral("address=") + v4[0], QStringLiteral("validate=no") },
+			                       6000, &errMsg);
+			for (int i = 1; ok && i < v4.size(); ++i) {
+				runHiddenToolSync(QStringLiteral("netsh.exe"),
+				                  { QStringLiteral("interface"), QStringLiteral("ipv4"), QStringLiteral("add"),
+				                    QStringLiteral("dnsservers"), nameArg, QStringLiteral("address=") + v4[i],
+				                    QStringLiteral("index=%1").arg(i + 1), QStringLiteral("validate=no") },
+				                  6000);
+			}
+		} else {
+			runHiddenToolSync(QStringLiteral("netsh.exe"),
+			                  { QStringLiteral("interface"), QStringLiteral("ipv4"), QStringLiteral("set"),
+			                    QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=dhcp") },
+			                  6000);
+		}
+		if (!v6.isEmpty()) {
+			QString v6Err;
+			const bool ok6 = runHiddenToolSync(QStringLiteral("netsh.exe"),
+			                                   { QStringLiteral("interface"), QStringLiteral("ipv6"), QStringLiteral("set"),
+			                                     QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=static"),
+			                                     QStringLiteral("address=") + v6[0], QStringLiteral("validate=no") },
+			                                   6000, &v6Err);
+			if (v4.isEmpty()) {
+				ok = ok6;
+				if (!ok6 && errMsg.isEmpty()) errMsg = v6Err;
+			}
+			for (int i = 1; ok6 && i < v6.size(); ++i) {
+				runHiddenToolSync(QStringLiteral("netsh.exe"),
+				                  { QStringLiteral("interface"), QStringLiteral("ipv6"), QStringLiteral("add"),
+				                    QStringLiteral("dnsservers"), nameArg, QStringLiteral("address=") + v6[i],
+				                    QStringLiteral("index=%1").arg(i + 1), QStringLiteral("validate=no") },
+				                  6000);
+			}
+		} else {
+			runHiddenToolSync(QStringLiteral("netsh.exe"),
+			                  { QStringLiteral("interface"), QStringLiteral("ipv6"), QStringLiteral("set"),
+			                    QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=dhcp") },
+			                  6000);
+		}
+	}
+
+	if (ok) {
+		runHiddenToolSync(QStringLiteral("ipconfig.exe"), { QStringLiteral("/flushdns") }, 4000);
+		out.insert(QStringLiteral("ok"), true);
+	} else {
+		out.insert(QStringLiteral("ok"), false);
+		out.insert(QStringLiteral("error"),
+		           errMsg.isEmpty() ? QStringLiteral("Could not update DNS (Administrator rights required).") : errMsg);
+	}
+	return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
+}
+
+QString resolveWinAdapterFriendlyByIfIndex(const QString& devStr) {
+	bool ok = false;
+	const ULONG ifIdx = devStr.toULong(&ok);
+	if (!ok || ifIdx == 0) return {};
+	ULONG bufLen = 32768;
+	QByteArray buf(static_cast<int>(bufLen), '\0');
+	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(static_cast<int>(bufLen));
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+	}
+	if (GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen) == NO_ERROR) {
+		for (const auto* a = addrs; a != nullptr; a = a->Next) {
+			if (a->IfIndex == ifIdx && a->FriendlyName) {
+				return QString::fromWCharArray(a->FriendlyName);
+			}
+		}
+	}
+	return {};
+}
+
+double measureWinIcmpAvgMs(const QString& host, int count) {
+	in_addr addr{};
+	if (inet_pton(AF_INET, host.trimmed().toLatin1().constData(), &addr) != 1) return -1.0;
+	HANDLE hIcmp = IcmpCreateFile();
+	if (hIcmp == INVALID_HANDLE_VALUE) return -1.0;
+	char sendData[16] = "obuntu-spd";
+	char replyBuf[sizeof(ICMP_ECHO_REPLY) + 64] = {};
+	double sum = 0.0;
+	int got = 0;
+	for (int i = 0; i < count; ++i) {
+		const DWORD n = IcmpSendEcho(hIcmp, addr.S_un.S_addr, sendData, sizeof(sendData),
+		                             nullptr, replyBuf, sizeof(replyBuf), 1000);
+		if (n > 0) {
+			const auto* rep = reinterpret_cast<const ICMP_ECHO_REPLY*>(replyBuf);
+			if (rep->Status == IP_SUCCESS) {
+				sum += static_cast<double>(rep->RoundTripTime);
+				++got;
+			}
+		}
+	}
+	IcmpCloseHandle(hIcmp);
+	return (got > 0) ? (sum / static_cast<double>(got)) : -1.0;
 }
 
 bool queryWinNetStatBytes(const QString& devStr, bool isTx, quint64& outBytes) {
@@ -3393,11 +3680,20 @@ void QsProcess::emitBarstatSample() {
 bool QsProcess::tryStartBuiltinWindowsProc() {
 #ifdef _WIN32
 	if (m_command.isEmpty()) return false;
-	const QString first = m_command.first();
-	const QString joined = m_command.join(QLatin1Char(' '));
+	// Unwrap QuickPanel.runTask wrapper: `bash -c '"$@" 2>&1' _ <prog> <args...>`
+	QStringList effCmd = m_command;
+	if (effCmd.size() >= 5
+	    && (effCmd[0] == QStringLiteral("bash") || effCmd[0] == QStringLiteral("sh"))
+	    && effCmd[1] == QStringLiteral("-c")
+	    && effCmd[2] == QStringLiteral("\"$@\" 2>&1")
+	    && effCmd[3] == QStringLiteral("_")) {
+		effCmd = effCmd.mid(4);
+	}
+	const QString first = effCmd.first();
+	const QString joined = effCmd.join(QLatin1Char(' '));
 
 	// 0. In-process `qs -p ... ipc call ...` (0 ms, zero subprocess)
-	if (tryHandleInProcessIpcCommand(first, m_command.mid(1))) {
+	if (tryHandleInProcessIpcCommand(first, effCmd.mid(1))) {
 		finishBuiltinImmediate(QByteArray());
 		return true;
 	}
@@ -3785,8 +4081,32 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 			return true;
 		}
 		if (joined.contains(QStringLiteral("device disconnect"))) {
+			const QString target = effCmd.value(3);
+			const QString friendly = resolveWinAdapterFriendlyByIfIndex(target);
+			if (!friendly.isEmpty()) {
+				const bool ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
+				                                  { QStringLiteral("interface"), QStringLiteral("set"),
+				                                    QStringLiteral("interface"), QStringLiteral("name=") + friendly,
+				                                    QStringLiteral("admin=disable") },
+				                                  5000);
+				finishBuiltinImmediate(QByteArray(), ok ? 0 : 1);
+				return true;
+			}
 			finishBuiltinImmediate(QByteArray(), disconnectWinWifi() ? 0 : 1);
 			return true;
+		}
+		if (joined.contains(QStringLiteral("device connect"))) {
+			const QString target = effCmd.value(3);
+			const QString friendly = resolveWinAdapterFriendlyByIfIndex(target);
+			if (!friendly.isEmpty()) {
+				const bool ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
+				                                  { QStringLiteral("interface"), QStringLiteral("set"),
+				                                    QStringLiteral("interface"), QStringLiteral("name=") + friendly,
+				                                    QStringLiteral("admin=enable") },
+				                                  5000);
+				finishBuiltinImmediate(QByteArray(), ok ? 0 : 1);
+				return true;
+			}
 		}
 		if (joined.contains(QStringLiteral("DEVICE,TYPE,STATE,CONNECTION"))) {
 			finishBuiltinImmediate(buildWinNmcliDevices(true));
@@ -3946,15 +4266,15 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 19b. Native Win32 Live Network Info & Async ICMP Ping (`obuntu-netinfo active` / `ping <host>`)
+	// 19b. Native Win32 Live Network Info, Async ICMP Ping, DNS Switcher & Speed Test
 	if (first == QStringLiteral("obuntu-netinfo")) {
-		const QString sub = m_command.value(1);
+		const QString sub = effCmd.value(1);
 		if (sub == QStringLiteral("active")) {
 			finishBuiltinImmediate(buildWinNetInfoActiveJson());
 			return true;
 		}
 		if (sub == QStringLiteral("ping")) {
-			const QString host = m_command.value(2, QStringLiteral("1.1.1.1"));
+			const QString host = effCmd.value(2, QStringLiteral("1.1.1.1"));
 			QPointer<QsProcess> self(this);
 			emit started();
 			QThreadPool::globalInstance()->start([self, host]() {
@@ -3969,6 +4289,100 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 			});
 			return true;
 		}
+		if (sub == QStringLiteral("dns") && effCmd.size() >= 4) {
+			const QString iface = effCmd[2];
+			const QString mode = effCmd[3];
+			const QStringList extra = effCmd.mid(4);
+			QPointer<QsProcess> self(this);
+			emit started();
+			QThreadPool::globalInstance()->start([self, iface, mode, extra]() {
+				const QByteArray res = runWinSetDnsJson(iface, mode, extra);
+				QMetaObject::invokeMethod(qGuiApp, [self, res]() {
+					if (!self || !self->running()) return;
+					self->emitStdoutBytes(res, true);
+					self->m_running = false;
+					emit self->runningChanged();
+					emit self->exited(0, 0);
+				}, Qt::QueuedConnection);
+			});
+			return true;
+		}
+	}
+	if (first == QStringLiteral("obuntu-speedtest")) {
+		QPointer<QsProcess> self(this);
+		emit started();
+		QThreadPool::globalInstance()->start([self]() {
+			auto sendLine = [self](const QByteArray& bytes) {
+				QMetaObject::invokeMethod(qGuiApp, [self, bytes]() {
+					if (!self || !self->running()) return;
+					self->emitStdoutBytes(bytes, false);
+				}, Qt::QueuedConnection);
+			};
+
+			sendLine(QByteArray("Testing latency... 10%\n"));
+			const double pingMs = measureWinIcmpAvgMs(QStringLiteral("1.1.1.1"), 3);
+			if (pingMs >= 0.0) {
+				sendLine(QStringLiteral("Ping: %1 ms\n").arg(pingMs, 0, 'f', 1).toUtf8());
+			}
+
+			sendLine(QByteArray("Testing download... 35%\n"));
+			bool anyOk = false;
+			QString dlOut;
+			if (runHiddenToolSync(QStringLiteral("C:\\Windows\\System32\\curl.exe"),
+			                      { QStringLiteral("-sS"), QStringLiteral("-L"), QStringLiteral("-o"), QStringLiteral("NUL"),
+			                        QStringLiteral("-w"), QStringLiteral("%{speed_download}"),
+			                        QStringLiteral("--connect-timeout"), QStringLiteral("8"),
+			                        QStringLiteral("--max-time"), QStringLiteral("20"),
+			                        QStringLiteral("https://speed.cloudflare.com/__down?bytes=10000000") },
+			                      22000, &dlOut)) {
+				bool okD = false;
+				const double bps = dlOut.toDouble(&okD);
+				if (okD && bps > 0.0) {
+					const double mbps = (bps * 8.0) / 1e6;
+					sendLine(QStringLiteral("Download: %1 Mbit/s\n").arg(mbps, 0, 'f', 1).toUtf8());
+					anyOk = true;
+				}
+			}
+
+			sendLine(QByteArray("Testing upload... 70%\n"));
+			const QString tmpPath = QDir::tempPath()
+			    + QStringLiteral("/obuntu-speedtest-up-%1.bin").arg(QCoreApplication::applicationPid());
+			QFile tmpFile(tmpPath);
+			if (tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+				const QByteArray chunk(65536, '\0');
+				for (int i = 0; i < 64; ++i) tmpFile.write(chunk); // 4 MiB upload payload
+				tmpFile.close();
+				QString ulOut;
+				if (runHiddenToolSync(QStringLiteral("C:\\Windows\\System32\\curl.exe"),
+				                      { QStringLiteral("-sS"), QStringLiteral("-L"), QStringLiteral("-o"), QStringLiteral("NUL"),
+				                        QStringLiteral("-w"), QStringLiteral("%{speed_upload}"),
+				                        QStringLiteral("--connect-timeout"), QStringLiteral("8"),
+				                        QStringLiteral("--max-time"), QStringLiteral("20"),
+				                        QStringLiteral("-X"), QStringLiteral("POST"),
+				                        QStringLiteral("--data-binary"), QStringLiteral("@") + QDir::toNativeSeparators(tmpPath),
+				                        QStringLiteral("https://speed.cloudflare.com/__up") },
+				                      22000, &ulOut)) {
+					bool okU = false;
+					const double bps = ulOut.toDouble(&okU);
+					if (okU && bps > 0.0) {
+						const double mbps = (bps * 8.0) / 1e6;
+						sendLine(QStringLiteral("Upload: %1 Mbit/s\n").arg(mbps, 0, 'f', 1).toUtf8());
+						anyOk = true;
+					}
+				}
+				QFile::remove(tmpPath);
+			}
+			sendLine(QByteArray("Done 100%\n"));
+
+			QMetaObject::invokeMethod(qGuiApp, [self, anyOk]() {
+				if (!self || !self->running()) return;
+				self->emitStdoutBytes(QByteArray(), true);
+				self->m_running = false;
+				emit self->runningChanged();
+				emit self->exited(anyOk ? 0 : 1, 0);
+			}, Qt::QueuedConnection);
+		});
+		return true;
 	}
 
 	// 19c. Native Win32 Displays & Refresh Rate (`obuntu-display state` / `set`)
