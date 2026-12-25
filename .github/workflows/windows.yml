@@ -63,3 +63,4 @@ jobs:
         with:
           name: quickshell-windows-x86_64
           path: dist/windows/**
+          retention-days: 1

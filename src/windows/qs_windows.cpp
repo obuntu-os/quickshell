@@ -888,6 +888,58 @@ bool runHiddenToolSync(const QString& exe, const QStringList& args, int timeoutM
 	return code == 0;
 }
 
+bool isWinProcessElevated() {
+	HANDLE hTok = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) || !hTok) return false;
+	TOKEN_ELEVATION elev{};
+	DWORD cb = sizeof(elev);
+	const bool ok = GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb) && elev.TokenIsElevated != 0;
+	CloseHandle(hTok);
+	return ok;
+}
+
+bool runElevatedNetshScript(const QStringList& lines, QString* outErr) {
+	const QString privTmpDir = obuntuRootDir() + QStringLiteral("\\tmp");
+	QDir().mkpath(privTmpDir);
+	const QString randId = QUuid::createUuid().toString(QUuid::Id128);
+	const QString scriptPath = privTmpDir + QStringLiteral("\\dns-") + randId + QStringLiteral(".nsh");
+	QFile f(scriptPath);
+	if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		if (outErr) *outErr = QStringLiteral("Failed to write temporary netsh script.");
+		return false;
+	}
+	f.write((lines.join(QStringLiteral("\r\n")) + QStringLiteral("\r\n")).toUtf8());
+	f.close();
+
+	const std::wstring wFile = L"C:\\Windows\\System32\\netsh.exe";
+	const std::wstring wArgs = (QStringLiteral("-f \"") + QDir::toNativeSeparators(scriptPath) + QLatin1Char('"')).toStdWString();
+	SHELLEXECUTEINFOW sei{};
+	sei.cbSize = sizeof(sei);
+	sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+	sei.lpVerb = L"runas";
+	sei.lpFile = wFile.c_str();
+	sei.lpParameters = wArgs.c_str();
+	sei.nShow = SW_HIDE;
+
+	bool ok = false;
+	if (ShellExecuteExW(&sei) && sei.hProcess) {
+		WaitForSingleObject(sei.hProcess, 15000);
+		DWORD exitCode = 1;
+		if (GetExitCodeProcess(sei.hProcess, &exitCode)) ok = (exitCode == 0);
+		CloseHandle(sei.hProcess);
+		if (!ok && outErr) *outErr = QStringLiteral("DNS update command returned an error.");
+	} else {
+		const DWORD err = GetLastError();
+		if (outErr) {
+			*outErr = (err == ERROR_CANCELLED)
+			    ? QStringLiteral("DNS change cancelled at UAC prompt.")
+			    : QStringLiteral("Could not request Administrator permission for DNS change.");
+		}
+	}
+	QFile::remove(scriptPath);
+	return ok;
+}
+
 QByteArray runWinSetDnsJson(const QString& ifaceName, const QString& mode, const QStringList& customServers) {
 	QJsonObject out;
 	if (ifaceName.trimmed().isEmpty()) {
@@ -895,7 +947,12 @@ QByteArray runWinSetDnsJson(const QString& ifaceName, const QString& mode, const
 		out.insert(QStringLiteral("error"), QStringLiteral("No active network adapter found."));
 		return QJsonDocument(out).toJson(QJsonDocument::Compact) + "\n";
 	}
-	const QString nameArg = QStringLiteral("name=") + ifaceName;
+	QString safeIface = ifaceName;
+	safeIface.remove(QLatin1Char('"'));
+	safeIface.remove(QLatin1Char('\r'));
+	safeIface.remove(QLatin1Char('\n'));
+	const QString nameArg = QStringLiteral("name=") + safeIface;
+	const QString quotedName = QStringLiteral("name=\"") + safeIface + QLatin1Char('"');
 	QStringList v4;
 	QStringList v6;
 	bool isAuto = false;
@@ -941,7 +998,37 @@ QByteArray runWinSetDnsJson(const QString& ifaceName, const QString& mode, const
 
 	QString errMsg;
 	bool ok = false;
-	if (isAuto) {
+	if (!isWinProcessElevated()) {
+		// Standard User (LeastPrivilege) desktop mode: request one clean Windows UAC consent
+		// prompt via `netsh -f <private-script>` (matching Linux polkit prompt behavior).
+		QStringList script;
+		if (isAuto) {
+			script << (QStringLiteral("interface ipv4 set dnsservers ") + quotedName + QStringLiteral(" source=dhcp"));
+			script << (QStringLiteral("interface ipv6 set dnsservers ") + quotedName + QStringLiteral(" source=dhcp"));
+		} else {
+			if (!v4.isEmpty()) {
+				script << (QStringLiteral("interface ipv4 set dnsservers ") + quotedName
+				           + QStringLiteral(" source=static address=") + v4[0] + QStringLiteral(" validate=no"));
+				for (int i = 1; i < v4.size(); ++i) {
+					script << (QStringLiteral("interface ipv4 add dnsservers ") + quotedName
+					           + QStringLiteral(" address=") + v4[i] + QStringLiteral(" index=%1 validate=no").arg(i + 1));
+				}
+			} else {
+				script << (QStringLiteral("interface ipv4 set dnsservers ") + quotedName + QStringLiteral(" source=dhcp"));
+			}
+			if (!v6.isEmpty()) {
+				script << (QStringLiteral("interface ipv6 set dnsservers ") + quotedName
+				           + QStringLiteral(" source=static address=") + v6[0] + QStringLiteral(" validate=no"));
+				for (int i = 1; i < v6.size(); ++i) {
+					script << (QStringLiteral("interface ipv6 add dnsservers ") + quotedName
+					           + QStringLiteral(" address=") + v6[i] + QStringLiteral(" index=%1 validate=no").arg(i + 1));
+				}
+			} else {
+				script << (QStringLiteral("interface ipv6 set dnsservers ") + quotedName + QStringLiteral(" source=dhcp"));
+			}
+		}
+		ok = runElevatedNetshScript(script, &errMsg);
+	} else if (isAuto) {
 		ok = runHiddenToolSync(QStringLiteral("netsh.exe"),
 		                       { QStringLiteral("interface"), QStringLiteral("ipv4"), QStringLiteral("set"),
 		                         QStringLiteral("dnsservers"), nameArg, QStringLiteral("source=dhcp") },
