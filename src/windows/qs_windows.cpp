@@ -5557,6 +5557,28 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 	else if (argv.canConvert<QString>()) list = QProcess::splitCommand(argv.toString());
 	if (list.isEmpty()) return;
 
+	// Unwrap simple `bash -lc "<cmd>"` / `sh -c "<cmd>"` wrappers used by TopBar.qml (`bar.runCmd`)
+	// and Dock.qml (`dock.launch`) BEFORE checking in-process QML interceptors!
+	if ((list.first() == QStringLiteral("bash") || list.first() == QStringLiteral("sh"))
+	    && list.size() >= 3
+	    && (list[1] == QStringLiteral("-c") || list[1] == QStringLiteral("-lc"))) {
+		const QString snippet = list[2].trimmed();
+#ifdef _WIN32
+		if (snippet == QStringLiteral("obuntu-dictate toggle") || snippet == QStringLiteral("obuntu-dictate start")) {
+			QTimer::singleShot(80, qGuiApp, []() { triggerWindowsVoiceTyping(); });
+			return;
+		}
+#endif
+		if (tryHandleDirectShellSnippet(snippet)) return;
+		if (!snippet.isEmpty()
+		    && !snippet.contains('|') && !snippet.contains(';')
+		    && !snippet.contains("&&") && !snippet.contains('>')
+		    && !snippet.contains('$') && !snippet.contains('\n')) {
+			const QStringList unwrapped = QProcess::splitCommand(snippet);
+			if (!unwrapped.isEmpty()) list = unwrapped;
+		}
+	}
+
 	if (tryHandleInProcessIpcCommand(list.first(), list.mid(1))) return;
 
 	// Native 0ms clipboard copy (`wl-copy -- <text>` from AiOverlay & AiHubOverlay)
@@ -5635,14 +5657,67 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 		});
 		return;
 	}
-	if (list.first() == QStringLiteral("obuntu-ai") && list.value(1) == QStringLiteral("panel")) {
-		const QString tab = list.value(2);
-		QTimer::singleShot(0, qGuiApp, [tab]() {
+	if (list.first() == QStringLiteral("obuntu-ai")) {
+		const QString sub = list.value(1).trimmed().toLower();
+		if (sub == QStringLiteral("overlay") || sub == QStringLiteral("ask") || sub.isEmpty()) {
+			const QString trigPath = translateLinuxPath(QStringLiteral("/tmp/obuntu-qs-ai.trigger"));
+			QDir().mkpath(QFileInfo(trigPath).absolutePath());
+			QFile f(trigPath);
+			if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+				const qint64 nowSec = QDateTime::currentSecsSinceEpoch();
+				f.write(QStringLiteral("{\"ts\":%1,\"query\":\"\"}\n").arg(nowSec).toUtf8());
+				f.close();
+			}
+			return;
+		}
+		if (sub == QStringLiteral("panel")) {
+			const QString tab = list.value(2);
+			QTimer::singleShot(0, qGuiApp, [tab]() {
+				bool ok = false;
+				IpcHandler::invokeTarget(QStringLiteral("aihub"), QStringLiteral("open"), { tab }, &ok);
+			});
+			return;
+		}
+	}
+	if (list.first() == QStringLiteral("obuntu-security")) {
+		QTimer::singleShot(0, qGuiApp, []() {
 			bool ok = false;
-			IpcHandler::invokeTarget(QStringLiteral("aihub"), QStringLiteral("open"), { tab }, &ok);
+			IpcHandler::invokeTarget(QStringLiteral("panel"), QStringLiteral("toggle"), { QStringLiteral("security") }, &ok);
 		});
 		return;
 	}
+#ifdef _WIN32
+	// Native 0ms Core Audio COM volume/mute for TopBar.qml wheel scroll (`wpctl set-volume ... 5%+/5%-`)
+	if (list.first() == QStringLiteral("wpctl") && list.size() >= 3) {
+		const QString sub = list[1];
+		qreal vol = 0.5;
+		bool muted = false;
+		queryEndpointVolume(QString(), true, vol, muted);
+		if (sub == QStringLiteral("set-volume")) {
+			const QString tok = list.last().trimmed();
+			if (tok.endsWith(QStringLiteral("%+"))) {
+				const qreal delta = tok.left(tok.size() - 2).toDouble() / 100.0;
+				setEndpointVolume(QString(), true, qBound(0.0, vol + delta, 1.0), true, muted, false);
+				return;
+			}
+			if (tok.endsWith(QStringLiteral("%-"))) {
+				const qreal delta = tok.left(tok.size() - 2).toDouble() / 100.0;
+				setEndpointVolume(QString(), true, qBound(0.0, vol - delta, 1.0), true, muted, false);
+				return;
+			}
+			if (tok.endsWith(QLatin1Char('%'))) {
+				const qreal target = tok.left(tok.size() - 1).toDouble() / 100.0;
+				setEndpointVolume(QString(), true, qBound(0.0, target, 1.0), true, muted, false);
+				return;
+			}
+		} else if (sub == QStringLiteral("set-mute")) {
+			const QString mode = list.last().trimmed().toLower();
+			const bool nextMute = (mode == QStringLiteral("toggle")) ? !muted : (mode == QStringLiteral("1") || mode == QStringLiteral("true"));
+			setEndpointVolume(QString(), true, vol, false, nextMute, true);
+			return;
+		}
+	}
+#endif
 
 #ifdef _WIN32
 	// Native 0ms screen brightness slider from QuickPanel -> Power

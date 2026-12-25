@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -62,6 +63,18 @@ int main(int argc, char* argv[]) {
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
 	app.setApplicationVersion(QStringLiteral(QUICKSHELL_WIN_VERSION));
+	// Explicit Obuntu Nerd Font + UI font fallback chain so TopBar/Dock/Panel icons match Obuntu Linux 1:1
+	QFont::insertSubstitutions(QStringLiteral("JetBrains Mono"), {
+		QStringLiteral("JetBrainsMono Nerd Font Mono"),
+		QStringLiteral("JetBrainsMono NF"),
+		QStringLiteral("Symbols Nerd Font Mono"),
+		QStringLiteral("Segoe UI Symbol"),
+	});
+	QFont::insertSubstitutions(QStringLiteral("Inter"), {
+		QStringLiteral("Segoe UI"),
+		QStringLiteral("Symbols Nerd Font Mono"),
+		QStringLiteral("Segoe UI Symbol"),
+	});
 	// Cap global worker pool to 4 threads (prevents 16+ idle pool threads on multi-core CPUs)
 	QThreadPool::globalInstance()->setMaxThreadCount(4);
 
