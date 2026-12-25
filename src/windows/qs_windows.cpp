@@ -129,6 +129,23 @@ QString obuntuRootDir() {
 	return qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("\\Obuntu");
 }
 
+// Prefers Admin-owned sibling / `C:\Program Files\Obuntu\bin` when installed system-wide,
+// falling back to portable `%LOCALAPPDATA%\Obuntu\bin`.
+QString obuntuBinDir() {
+	const QString appDir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
+	if (!appDir.isEmpty() && QFileInfo::exists(appDir + QStringLiteral("\\obuntu-win.exe"))) {
+		return appDir;
+	}
+	const QString pf = qEnvironmentVariable("ProgramFiles");
+	if (!pf.isEmpty()) {
+		const QString sysBin = pf + QStringLiteral("\\Obuntu\\bin");
+		if (QFileInfo::exists(sysBin + QStringLiteral("\\obuntu-win.exe"))) {
+			return sysBin;
+		}
+	}
+	return obuntuRootDir() + QStringLiteral("\\bin");
+}
+
 bool tryHandleInProcessIpcCommand(const QString& cmd, const QStringList& args) {
 	if (cmd != QStringLiteral("qs") && cmd != QStringLiteral("quickshell")) return false;
 	const int ipcIdx = args.indexOf(QStringLiteral("ipc"));
@@ -218,7 +235,8 @@ QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
 		}
 	}
 
-	const QString obuntuBin = obuntuRootDir() + QStringLiteral("\\bin");
+	const QString obuntuBin = obuntuBinDir();
+	const QString localBin = obuntuRootDir() + QStringLiteral("\\bin");
 	const QString linuxBin = obuntuRootDir() + QStringLiteral("\\linux-bin");
 
 	// Fast-path: invoke Obuntu CLI shims directly via `obuntu-win.exe linux cmd <cmd>` (zero cmd.exe middleman!)
@@ -232,11 +250,12 @@ QString resolveWindowsCommand(const QString& cmd, QStringList& args) {
 		return obuntuWinExe;
 	}
 
-	// Resolve `flea`, `quickshell`, `qs`, etc. from Obuntu's native bin/shim dirs first.
+	// Resolve `flea`, `quickshell`, `qs`, etc. from Obuntu's native bin/shim dirs first (Admin-owned Program Files preferred).
 	// Security: NEVER wrap `.cmd` shims in `cmd.exe /C` (prevents `& | > %VAR%` shell metacharacter injection);
 	// `.cmd` shims are already dispatched safely above via `obuntu-win.exe linux cmd <cmd>`.
 	const QStringList candidates = {
 		obuntuBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
+		localBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
 		linuxBin + QStringLiteral("\\") + effectiveCmd + QStringLiteral(".exe"),
 	};
 	for (const auto& c : candidates) {
@@ -4925,7 +4944,8 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 	if (first == QStringLiteral("test") && joined.contains(QStringLiteral("obuntu-ai-studio"))) {
-		const bool hasStudio = QFileInfo::exists(obuntuRootDir() + QStringLiteral("\\bin\\obuntu-ai-studio.exe"));
+		const bool hasStudio = QFileInfo::exists(obuntuBinDir() + QStringLiteral("\\obuntu-ai-studio.exe"))
+		                       || QFileInfo::exists(obuntuRootDir() + QStringLiteral("\\bin\\obuntu-ai-studio.exe"));
 		finishBuiltinImmediate(QByteArray(), hasStudio ? 0 : 1);
 		return true;
 	}
@@ -5713,7 +5733,9 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 		if (!url.isEmpty()) return finish(url);
 	}
 
-	// 4. Lookup in Obuntu bin / PATH
+	// 4. Lookup in Obuntu bin (Admin-owned Program Files preferred) / PATH
+	const QString sysObuntuExe = obuntuBinDir() + QStringLiteral("\\") + trimmed + QStringLiteral(".exe");
+	if (QFileInfo::exists(sysObuntuExe)) return finish(toIconUrl(sysObuntuExe));
 	const QString obuntuExe = obuntuRootDir() + QStringLiteral("\\bin\\") + trimmed + QStringLiteral(".exe");
 	if (QFileInfo::exists(obuntuExe)) return finish(toIconUrl(obuntuExe));
 	const QString pathExe = QStandardPaths::findExecutable(trimmed);
@@ -6206,6 +6228,8 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 		sys32 + QStringLiteral("\\cmd.exe")
 	});
 	const QString fleaIcon = firstExisting({
+		obuntuBinDir() + QStringLiteral("\\flea-gui.exe"),
+		obuntuBinDir() + QStringLiteral("\\flea.exe"),
 		obuntuRootDir() + QStringLiteral("\\bin\\flea-gui.exe"),
 		obuntuRootDir() + QStringLiteral("\\bin\\flea.exe"),
 		qEnvironmentVariable("SystemRoot") + QStringLiteral("\\explorer.exe")
@@ -6220,6 +6244,7 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 	});
 	const QString qsExeIcon = QCoreApplication::applicationFilePath();
 	const QString monIcon = firstExisting({
+		obuntuBinDir() + QStringLiteral("\\btop4win.exe"),
 		obuntuRootDir() + QStringLiteral("\\bin\\btop4win.exe"),
 		sys32 + QStringLiteral("\\Taskmgr.exe"),
 		termIcon

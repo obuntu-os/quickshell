@@ -89,8 +89,12 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (qmlPath.isEmpty()) {
-		const QString def = qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("\\Obuntu\\quickshell\\shell.qml");
-		if (QFileInfo::exists(def)) qmlPath = def;
+		const QString siblingQml = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../quickshell/shell.qml"));
+		const QString pfQml = qEnvironmentVariable("ProgramFiles") + QStringLiteral("\\Obuntu\\quickshell\\shell.qml");
+		const QString localQml = qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("\\Obuntu\\quickshell\\shell.qml");
+		if (QFileInfo::exists(siblingQml)) qmlPath = siblingQml;
+		else if (!qEnvironmentVariable("ProgramFiles").isEmpty() && QFileInfo::exists(pfQml)) qmlPath = pfQml;
+		else if (QFileInfo::exists(localQml)) qmlPath = localQml;
 		else {
 			QTextStream(stdout) << "Usage: quickshell -p <path/to/shell.qml> | --check-qml <file.qml> | ipc call <target> <fn>\n";
 			return 0;
