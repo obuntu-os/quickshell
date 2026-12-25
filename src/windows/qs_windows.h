@@ -673,6 +673,9 @@ class QsProcess : public QObject, public QQmlParserStatus {
 	Q_PROPERTY(QStringList command READ command WRITE setCommand NOTIFY commandChanged)
 	Q_PROPERTY(bool running READ running WRITE setRunning NOTIFY runningChanged)
 	Q_PROPERTY(bool stdinEnabled READ stdinEnabled WRITE setStdinEnabled NOTIFY stdinEnabledChanged)
+	Q_PROPERTY(QVariantMap environment READ environment WRITE setEnvironment NOTIFY environmentChanged)
+	Q_PROPERTY(bool clearEnvironment READ clearEnvironment WRITE setClearEnvironment NOTIFY clearEnvironmentChanged)
+	Q_PROPERTY(QString workingDirectory READ workingDirectory WRITE setWorkingDirectory NOTIFY workingDirectoryChanged)
 	Q_PROPERTY(QObject* stdout READ stdoutObj WRITE setStdoutObj NOTIFY stdoutChanged)
 	Q_PROPERTY(QObject* stderr READ stderrObj WRITE setStderrObj NOTIFY stderrChanged)
 public:
@@ -684,6 +687,12 @@ public:
 	void setRunning(bool r);
 	bool stdinEnabled() const { return m_stdinEnabled; }
 	void setStdinEnabled(bool v) { if (m_stdinEnabled != v) { m_stdinEnabled = v; emit stdinEnabledChanged(); } }
+	QVariantMap environment() const { return m_environment; }
+	void setEnvironment(const QVariantMap& e) { m_environment = e; emit environmentChanged(); }
+	bool clearEnvironment() const { return m_clearEnvironment; }
+	void setClearEnvironment(bool v) { if (m_clearEnvironment != v) { m_clearEnvironment = v; emit clearEnvironmentChanged(); } }
+	QString workingDirectory() const { return m_workingDirectory; }
+	void setWorkingDirectory(const QString& d) { if (m_workingDirectory != d) { m_workingDirectory = d; emit workingDirectoryChanged(); } }
 	QObject* stdoutObj() const { return m_stdout; }
 	void setStdoutObj(QObject* o) { m_stdout = o; emit stdoutChanged(); }
 	QObject* stderrObj() const { return m_stderr; }
@@ -696,6 +705,9 @@ signals:
 	void commandChanged();
 	void runningChanged();
 	void stdinEnabledChanged();
+	void environmentChanged();
+	void clearEnvironmentChanged();
+	void workingDirectoryChanged();
 	void stdoutChanged();
 	void stderrChanged();
 	void started();
@@ -711,6 +723,9 @@ private:
 	bool m_running = false;
 	bool m_complete = false;
 	bool m_stdinEnabled = false;
+	QVariantMap m_environment;
+	bool m_clearEnvironment = false;
+	QString m_workingDirectory;
 	QObject* m_stdout = nullptr;
 	QObject* m_stderr = nullptr;
 	QProcess* m_proc = nullptr;

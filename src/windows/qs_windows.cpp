@@ -18,6 +18,7 @@
 #include <QMutexLocker>
 #include <QPainter>
 #include <QPointer>
+#include <QProcessEnvironment>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QRegularExpression>
@@ -26,6 +27,7 @@
 #include <QThreadPool>
 #include <QTimeZone>
 #include <QUrl>
+#include <QUuid>
 #include <cmath>
 
 #ifdef _WIN32
@@ -4645,8 +4647,10 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 			}
 
 			sendLine(QByteArray("Testing upload... 70%\n"));
-			const QString tmpPath = QDir::tempPath()
-			    + QStringLiteral("/obuntu-speedtest-up-%1.bin").arg(QCoreApplication::applicationPid());
+			const QString privTmpDir = obuntuRootDir() + QStringLiteral("\\tmp");
+			QDir().mkpath(privTmpDir);
+			const QString randId = QUuid::createUuid().toString(QUuid::Id128);
+			const QString tmpPath = privTmpDir + QStringLiteral("\\speedtest-up-") + randId + QStringLiteral(".bin");
 			QFile tmpFile(tmpPath);
 			if (tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
 				const QByteArray chunk(65536, '\0');
@@ -4790,6 +4794,19 @@ void QsProcess::startProc() {
 	}
 
 	m_proc = new QProcess(this);
+	if (m_clearEnvironment || !m_environment.isEmpty()) {
+		QProcessEnvironment env = m_clearEnvironment
+		    ? QProcessEnvironment()
+		    : QProcessEnvironment::systemEnvironment();
+		for (auto it = m_environment.constBegin(); it != m_environment.constEnd(); ++it) {
+			if (it.value().isNull()) env.remove(it.key());
+			else env.insert(it.key(), it.value().toString());
+		}
+		m_proc->setProcessEnvironment(env);
+	}
+	if (!m_workingDirectory.isEmpty()) {
+		m_proc->setWorkingDirectory(translateLinuxPath(m_workingDirectory));
+	}
 #ifdef _WIN32
 	m_proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* ca) {
 		ca->flags |= CREATE_NO_WINDOW;
@@ -6584,6 +6601,8 @@ QsIpcServer::QsIpcServer(QObject* parent) : QObject(parent) {}
 
 void QsIpcServer::start(const QString& pipeName) {
 	QLocalServer::removeServer(pipeName);
+	// Restrict named pipe access strictly to the current user (blocks other local users & remote SMB clients)
+	m_server.setSocketOptions(QLocalServer::UserAccessOption);
 	if (!m_server.listen(pipeName)) return;
 	connect(&m_server, &QLocalServer::newConnection, this, [this]() {
 		while (auto* sock = m_server.nextPendingConnection()) {
