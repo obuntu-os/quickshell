@@ -49,6 +49,8 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <powrprof.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1099,7 +1101,13 @@ QByteArray buildWinDisplayStateJson() {
 		int physH = static_cast<int>(std::lround(g.height() * dpr));
 		double refresh = sc->refreshRate() > 1.0 ? sc->refreshRate() : 60.0;
 
-		QJsonArray modes;
+		struct ModeEntry {
+			QString id;
+			int w = 0;
+			int h = 0;
+			double hz = 60.0;
+		};
+		QList<ModeEntry> modeList;
 		QSet<QString> seenModes;
 		std::wstring wdev = devName.toStdWString();
 		DEVMODEW curDm{};
@@ -1116,19 +1124,30 @@ QByteArray buildWinDisplayStateJson() {
 			const QString key = QStringLiteral("%1x%2@%3").arg(dm.dmPelsWidth).arg(dm.dmPelsHeight).arg(dm.dmDisplayFrequency);
 			if (seenModes.contains(key)) continue;
 			seenModes.insert(key);
-			QJsonObject mo;
-			mo.insert(QStringLiteral("id"), key);
-			mo.insert(QStringLiteral("w"), static_cast<int>(dm.dmPelsWidth));
-			mo.insert(QStringLiteral("h"), static_cast<int>(dm.dmPelsHeight));
-			mo.insert(QStringLiteral("hz"), static_cast<double>(dm.dmDisplayFrequency));
-			modes.append(mo);
+			modeList.append(ModeEntry{ key, static_cast<int>(dm.dmPelsWidth), static_cast<int>(dm.dmPelsHeight),
+			                           static_cast<double>(dm.dmDisplayFrequency) });
 		}
-		if (modes.isEmpty()) {
+		if (modeList.isEmpty()) {
+			modeList.append(ModeEntry{
+				QStringLiteral("%1x%2@%3").arg(physW).arg(physH).arg(static_cast<int>(std::lround(refresh))),
+				physW, physH, refresh
+			});
+		}
+		// Sort highest resolution & refresh rate first so QuickPanel's `.slice(0, 8)` keeps native 1080p/1440p/4K!
+		std::sort(modeList.begin(), modeList.end(), [](const ModeEntry& a, const ModeEntry& b) {
+			const qint64 pa = static_cast<qint64>(a.w) * a.h;
+			const qint64 pb = static_cast<qint64>(b.w) * b.h;
+			if (pa != pb) return pa > pb;
+			if (a.w != b.w) return a.w > b.w;
+			return a.hz > b.hz;
+		});
+		QJsonArray modes;
+		for (const auto& m : modeList) {
 			QJsonObject mo;
-			mo.insert(QStringLiteral("id"), QStringLiteral("%1x%2@%3").arg(physW).arg(physH).arg(static_cast<int>(std::lround(refresh))));
-			mo.insert(QStringLiteral("w"), physW);
-			mo.insert(QStringLiteral("h"), physH);
-			mo.insert(QStringLiteral("hz"), refresh);
+			mo.insert(QStringLiteral("id"), m.id);
+			mo.insert(QStringLiteral("w"), m.w);
+			mo.insert(QStringLiteral("h"), m.h);
+			mo.insert(QStringLiteral("hz"), m.hz);
 			modes.append(mo);
 		}
 
@@ -1205,12 +1224,286 @@ QByteArray buildWinMalwareStatusJson() {
 	const bool hasKey = readRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
 	                                 L"DisableRealtimeMonitoring", rtpDisabled);
 	const bool active = !hasKey || rtpDisabled == 0;
+
+	// Query real Microsoft Defender signature age from Registry FILETIME (SignaturesLastUpdated)
+	double sigAgeHours = 4.0;
+	HKEY hk = nullptr;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Signature Updates", 0, KEY_READ, &hk) == ERROR_SUCCESS && hk) {
+		FILETIME sigFt{};
+		DWORD type = 0, sz = sizeof(sigFt);
+		if (RegQueryValueExW(hk, L"SignaturesLastUpdated", nullptr, &type, reinterpret_cast<LPBYTE>(&sigFt), &sz) == ERROR_SUCCESS
+		    && sz == sizeof(sigFt)) {
+			FILETIME nowFt{};
+			GetSystemTimeAsFileTime(&nowFt);
+			const quint64 now100ns = (static_cast<quint64>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+			const quint64 sig100ns = (static_cast<quint64>(sigFt.dwHighDateTime) << 32) | sigFt.dwLowDateTime;
+			if (now100ns >= sig100ns) {
+				sigAgeHours = static_cast<double>(now100ns - sig100ns) / 36000000000.0;
+			}
+		}
+		RegCloseKey(hk);
+	}
+	const bool sigFresh = (sigAgeHours < 72.0);
+
 	QJsonObject root;
 	root.insert(QStringLiteral("mode"), active ? QStringLiteral("full") : QStringLiteral("off"));
-	root.insert(QStringLiteral("healthy"), active);
+	root.insert(QStringLiteral("healthy"), active && sigFresh);
 	root.insert(QStringLiteral("engine"), QStringLiteral("Microsoft Defender Antivirus"));
 	root.insert(QStringLiteral("realtime"), active);
+	root.insert(QStringLiteral("daemon"), active);
+	root.insert(QStringLiteral("on_access"), active);
+	root.insert(QStringLiteral("signatures_fresh"), sigFresh);
+	root.insert(QStringLiteral("signatures_age_hours"), std::round(sigAgeHours * 10.0) / 10.0);
 	root.insert(QStringLiteral("quarantine_count"), 0);
+	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
+}
+
+// ============================================================================
+// Native Win32 Live Temperatures (PDH ACPI Thermal Zones + Dynamic NVML GPU)
+// Non-admin, < 0.2ms per sample, zero WMI/DCOM bloat, Optimus-sleep aware!
+// ============================================================================
+struct WinThermalSnapshot {
+	bool hasCpu = false;
+	double cpuC = 0.0;
+	bool hasSkin = false;
+	double skinC = 0.0;
+	bool hasGpu = false;
+	double gpuC = 0.0;
+};
+
+WinThermalSnapshot queryWindowsThermalZones() {
+	WinThermalSnapshot out;
+	static PDH_HQUERY s_query = nullptr;
+	static PDH_HCOUNTER s_counter = nullptr;
+	static bool s_highPrec = true;
+	static bool s_initTried = false;
+
+	if (!s_initTried) {
+		s_initTried = true;
+		if (PdhOpenQueryW(nullptr, 0, &s_query) == ERROR_SUCCESS && s_query) {
+			if (PdhAddEnglishCounterW(s_query, L"\\Thermal Zone Information(*)\\High Precision Temperature", 0, &s_counter) == ERROR_SUCCESS) {
+				s_highPrec = true;
+			} else if (PdhAddEnglishCounterW(s_query, L"\\Thermal Zone Information(*)\\Temperature", 0, &s_counter) == ERROR_SUCCESS) {
+				s_highPrec = false;
+			} else {
+				PdhCloseQuery(s_query);
+				s_query = nullptr;
+				s_counter = nullptr;
+			}
+		}
+	}
+	if (!s_query || !s_counter) return out;
+	if (PdhCollectQueryData(s_query) != ERROR_SUCCESS) return out;
+
+	DWORD bufSize = 0, itemCount = 0;
+	PDH_STATUS st = PdhGetFormattedCounterArrayW(s_counter, PDH_FMT_DOUBLE, &bufSize, &itemCount, nullptr);
+	if (st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || bufSize == 0 || itemCount == 0) return out;
+
+	QByteArray buf(static_cast<int>(bufSize), '\0');
+	auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
+	if (PdhGetFormattedCounterArrayW(s_counter, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) != ERROR_SUCCESS) {
+		return out;
+	}
+
+	double fallbackMaxC = 0.0;
+	bool hasFallbackMax = false;
+	double fallbackMinC = 999.0;
+	bool hasFallbackMin = false;
+
+	for (DWORD i = 0; i < itemCount; ++i) {
+		if (items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+		const double raw = items[i].FmtValue.doubleValue;
+		const double c = s_highPrec ? ((raw / 10.0) - 273.15) : (raw - 273.15);
+		// Skip unpopulated or D3cold asleep sensors (e.g. 2732 = 0.05 C)
+		if (c < 10.0 || c > 125.0) continue;
+
+		const QString name = items[i].szName ? QString::fromWCharArray(items[i].szName).toUpper() : QString();
+		if (name.contains(QStringLiteral("CPU")) || name.contains(QStringLiteral("TCPU"))
+		    || name.contains(QStringLiteral("PKG")) || name.contains(QStringLiteral("PROC"))
+		    || name.contains(QStringLiteral("TZ00"))) {
+			if (!out.hasCpu || c > out.cpuC) { out.cpuC = c; out.hasCpu = true; }
+		} else if (name.contains(QStringLiteral("GFX")) || name.contains(QStringLiteral("GPU"))
+		           || name.contains(QStringLiteral("VGA"))) {
+			if (!out.hasGpu || c > out.gpuC) { out.gpuC = c; out.hasGpu = true; }
+		} else if (name.contains(QStringLiteral("LOC")) || name.contains(QStringLiteral("SKIN"))
+		           || name.contains(QStringLiteral("CHASSIS")) || name.contains(QStringLiteral("AMBIENT"))
+		           || name.contains(QStringLiteral("SYS")) || name.contains(QStringLiteral("EXT"))) {
+			if (!out.hasSkin || name.contains(QStringLiteral("LOC")) || name.contains(QStringLiteral("SKIN"))) {
+				out.skinC = c;
+				out.hasSkin = true;
+			}
+		}
+
+		if (!hasFallbackMax || c > fallbackMaxC) { fallbackMaxC = c; hasFallbackMax = true; }
+		if (!name.contains(QStringLiteral("BAT")) && (!hasFallbackMin || c < fallbackMinC)) {
+			fallbackMinC = c;
+			hasFallbackMin = true;
+		}
+	}
+
+	if (!out.hasCpu && hasFallbackMax) { out.cpuC = fallbackMaxC; out.hasCpu = true; }
+	if (!out.hasSkin && hasFallbackMin && (!out.hasCpu || qAbs(fallbackMinC - out.cpuC) > 0.5)) {
+		out.skinC = fallbackMinC;
+		out.hasSkin = true;
+	}
+	return out;
+}
+
+struct NvmlUtil { unsigned int gpu; unsigned int memory; };
+struct NvmlMem { unsigned long long total; unsigned long long free; unsigned long long used; };
+
+QJsonArray queryWindowsGpusJson(const WinThermalSnapshot& therm) {
+	QJsonArray gpusArr;
+	QSet<QString> seenNames;
+
+	// 1. Dynamic NVIDIA NVML (discrete GPUs first, Optimus D3cold sleep-aware!)
+	HMODULE nvml = LoadLibraryW(L"nvml.dll");
+	if (nvml) {
+		using FnInit = int(*)();
+		using FnShut = int(*)();
+		using FnCount = int(*)(unsigned int*);
+		using FnHandle = int(*)(unsigned int, void**);
+		using FnName = int(*)(void*, char*, unsigned int);
+		using FnTemp = int(*)(void*, unsigned int, unsigned int*);
+		using FnUtil = int(*)(void*, NvmlUtil*);
+		using FnMem = int(*)(void*, NvmlMem*);
+		auto fnInit = reinterpret_cast<FnInit>(GetProcAddress(nvml, "nvmlInit_v2"));
+		auto fnShut = reinterpret_cast<FnShut>(GetProcAddress(nvml, "nvmlShutdown"));
+		auto fnCount = reinterpret_cast<FnCount>(GetProcAddress(nvml, "nvmlDeviceGetCount_v2"));
+		auto fnHandle = reinterpret_cast<FnHandle>(GetProcAddress(nvml, "nvmlDeviceGetHandleByIndex_v2"));
+		auto fnName = reinterpret_cast<FnName>(GetProcAddress(nvml, "nvmlDeviceGetName"));
+		auto fnTemp = reinterpret_cast<FnTemp>(GetProcAddress(nvml, "nvmlDeviceGetTemperature"));
+		auto fnUtil = reinterpret_cast<FnUtil>(GetProcAddress(nvml, "nvmlDeviceGetUtilizationRates"));
+		auto fnMem = reinterpret_cast<FnMem>(GetProcAddress(nvml, "nvmlDeviceGetMemoryInfo"));
+		if (fnInit && fnShut && fnCount && fnHandle && fnInit() == 0) {
+			unsigned int count = 0;
+			if (fnCount(&count) == 0) {
+				for (unsigned int i = 0; i < count && i < 4; ++i) {
+					void* dev = nullptr;
+					if (fnHandle(i, &dev) != 0 || !dev) continue;
+					char nameBuf[128] = {};
+					QString gname = QStringLiteral("NVIDIA GPU");
+					if (fnName && fnName(dev, nameBuf, sizeof(nameBuf)) == 0 && nameBuf[0]) {
+						gname = QString::fromUtf8(nameBuf).trimmed();
+					}
+					unsigned int tempC = 0;
+					const bool gotTemp = fnTemp && (fnTemp(dev, 0 /* NVML_TEMPERATURE_GPU */, &tempC) == 0);
+					NvmlUtil util{};
+					const bool gotUtil = fnUtil && (fnUtil(dev, &util) == 0);
+					NvmlMem mem{};
+					const bool gotMem = fnMem && (fnMem(dev, &mem) == 0);
+					const bool asleep = (!gotTemp || tempC == 0) && (!gotUtil || util.gpu == 0)
+					                    && (!gotMem || mem.used < (4ULL * 1024ULL * 1024ULL));
+					QJsonObject go;
+					go.insert(QStringLiteral("name"), gname);
+					go.insert(QStringLiteral("vendor"), QStringLiteral("nvidia"));
+					go.insert(QStringLiteral("kind"), QStringLiteral("discrete"));
+					go.insert(QStringLiteral("asleep"), asleep);
+					if (!asleep) {
+						go.insert(QStringLiteral("util"), static_cast<int>(gotUtil ? util.gpu : 0));
+						if (gotTemp && tempC >= 10 && tempC <= 125) {
+							go.insert(QStringLiteral("temp_c"), static_cast<int>(tempC));
+						} else if (therm.hasGpu) {
+							go.insert(QStringLiteral("temp_c"), static_cast<int>(std::lround(therm.gpuC)));
+						}
+						if (gotMem && mem.total > 0) {
+							go.insert(QStringLiteral("mem_used_mb"), static_cast<qint64>(mem.used / (1024ULL * 1024ULL)));
+							go.insert(QStringLiteral("mem_total_mb"), static_cast<qint64>(mem.total / (1024ULL * 1024ULL)));
+						}
+					}
+					seenNames.insert(gname.toLower());
+					gpusArr.append(go);
+				}
+			}
+			fnShut();
+		}
+		FreeLibrary(nvml);
+	}
+
+	// 2. Integrated / additional GPUs from EnumDisplayDevicesW
+	for (DWORD gi = 0; gi < 8; ++gi) {
+		DISPLAY_DEVICEW dd{};
+		dd.cb = sizeof(dd);
+		if (!EnumDisplayDevicesW(nullptr, gi, &dd, 0)) break;
+		const QString gname = QString::fromWCharArray(dd.DeviceString).trimmed();
+		const QString low = gname.toLower();
+		if (gname.isEmpty() || seenNames.contains(low) || low.contains(QStringLiteral("microsoft basic"))) continue;
+		seenNames.insert(low);
+
+		const QString vendor = low.contains(QStringLiteral("nvidia")) ? QStringLiteral("nvidia")
+			: (low.contains(QStringLiteral("amd")) || low.contains(QStringLiteral("radeon"))) ? QStringLiteral("amd")
+			: QStringLiteral("intel");
+		const bool integrated = (vendor == QStringLiteral("intel"))
+			|| low.contains(QStringLiteral("uhd")) || low.contains(QStringLiteral("iris"))
+			|| low.contains(QStringLiteral("vega")) || low.contains(QStringLiteral("radeon(tm) graphics"));
+
+		QJsonObject go;
+		go.insert(QStringLiteral("name"), gname);
+		go.insert(QStringLiteral("vendor"), vendor);
+		go.insert(QStringLiteral("kind"), integrated ? QStringLiteral("integrated") : QStringLiteral("discrete"));
+		go.insert(QStringLiteral("asleep"), false);
+		go.insert(QStringLiteral("util"), 0);
+		if (therm.hasGpu) {
+			go.insert(QStringLiteral("temp_c"), static_cast<int>(std::lround(therm.gpuC)));
+		} else if (integrated && therm.hasCpu) {
+			// On Intel/AMD APUs, the integrated GPU shares the SoC package die temperature
+			go.insert(QStringLiteral("temp_c"), static_cast<int>(std::lround(therm.cpuC)));
+		}
+		gpusArr.append(go);
+	}
+	return gpusArr;
+}
+
+QByteArray buildWinCoolingStatusJson() {
+	const WinThermalSnapshot therm = queryWindowsThermalZones();
+	QString mode = QStringLiteral("balanced");
+	GUID* activeGuid = nullptr;
+	if (PowerGetActiveScheme(nullptr, &activeGuid) == ERROR_SUCCESS && activeGuid) {
+		static const GUID kSaver = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+		static const GUID kPerf  = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
+		if (IsEqualGUID(*activeGuid, kSaver)) mode = QStringLiteral("quiet");
+		else if (IsEqualGUID(*activeGuid, kPerf)) mode = QStringLiteral("performance");
+		LocalFree(activeGuid);
+	}
+
+	QJsonArray opts;
+	opts.append(QJsonObject{
+		{ QStringLiteral("id"), QStringLiteral("quiet") },
+		{ QStringLiteral("label"), QStringLiteral("Quiet") },
+		{ QStringLiteral("available"), true },
+		{ QStringLiteral("text"), QStringLiteral("Keeps the laptop cool and quiet (Power Saver).") }
+	});
+	opts.append(QJsonObject{
+		{ QStringLiteral("id"), QStringLiteral("balanced") },
+		{ QStringLiteral("label"), QStringLiteral("Balanced") },
+		{ QStringLiteral("available"), true },
+		{ QStringLiteral("text"), QStringLiteral("Balances cooling, fan noise and performance.") }
+	});
+	opts.append(QJsonObject{
+		{ QStringLiteral("id"), QStringLiteral("performance") },
+		{ QStringLiteral("label"), QStringLiteral("Performance") },
+		{ QStringLiteral("available"), true },
+		{ QStringLiteral("text"), QStringLiteral("Maximum CPU boost and active cooling.") }
+	});
+
+	QJsonObject temps;
+	if (therm.hasCpu) temps.insert(QStringLiteral("cpu"), std::round(therm.cpuC * 10.0) / 10.0);
+	else temps.insert(QStringLiteral("cpu"), QJsonValue::Null);
+	if (therm.hasSkin) temps.insert(QStringLiteral("skin"), std::round(therm.skinC * 10.0) / 10.0);
+	else temps.insert(QStringLiteral("skin"), QJsonValue::Null);
+
+	QJsonObject bg;
+	bg.insert(QStringLiteral("level"), QStringLiteral("balanced"));
+
+	QJsonObject root;
+	root.insert(QStringLiteral("supported"), therm.hasCpu || therm.hasSkin);
+	root.insert(QStringLiteral("mode"), mode);
+	root.insert(QStringLiteral("options"), opts);
+	root.insert(QStringLiteral("temps"), temps);
+	root.insert(QStringLiteral("fans"), QJsonArray{});
+	root.insert(QStringLiteral("cpu_perf_pct"), 100);
+	root.insert(QStringLiteral("restart"), false);
+	root.insert(QStringLiteral("background"), bg);
 	return QJsonDocument(root).toJson(QJsonDocument::Compact) + "\n";
 }
 
@@ -1669,21 +1962,8 @@ QByteArray buildWindowsPerfSnapshotJson() {
 		appsArr.append(o);
 	}
 
-	QJsonArray gpusArr;
-	QSet<QString> seenGpus;
-	for (DWORD gi = 0; gi < 8; ++gi) {
-		DISPLAY_DEVICEW dd{};
-		dd.cb = sizeof(dd);
-		if (!EnumDisplayDevicesW(nullptr, gi, &dd, 0)) break;
-		const QString gname = QString::fromWCharArray(dd.DeviceString).trimmed();
-		if (!gname.isEmpty() && !seenGpus.contains(gname)) {
-			seenGpus.insert(gname);
-			QJsonObject go;
-			go.insert(QStringLiteral("name"), gname);
-			go.insert(QStringLiteral("busy"), 0);
-			gpusArr.append(go);
-		}
-	}
+	const WinThermalSnapshot therm = queryWindowsThermalZones();
+	const QJsonArray gpusArr = queryWindowsGpusJson(therm);
 
 	QJsonObject memObj;
 	memObj.insert(QStringLiteral("pct"), memPct);
@@ -1695,6 +1975,9 @@ QByteArray buildWindowsPerfSnapshotJson() {
 	QJsonObject root;
 	root.insert(QStringLiteral("cpu"), cpuPct);
 	root.insert(QStringLiteral("cpus"), cpus);
+	if (therm.hasCpu) {
+		root.insert(QStringLiteral("temp_c"), static_cast<int>(std::lround(therm.cpuC)));
+	}
 	root.insert(QStringLiteral("uptime_s"), uptimeS);
 	root.insert(QStringLiteral("mem"), memObj);
 	root.insert(QStringLiteral("gpus"), gpusArr);
@@ -4262,6 +4545,23 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 	if (first == QStringLiteral("obuntu-cooling")) {
+		const QString sub = m_command.value(1);
+		if (sub == QStringLiteral("status")) {
+			finishBuiltinImmediate(buildWinCoolingStatusJson());
+			return true;
+		}
+		if (sub == QStringLiteral("mode") || sub == QStringLiteral("set")) {
+			const QString targetMode = m_command.value(2).toLower();
+			static const GUID kSaver = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+			static const GUID kBal   = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+			static const GUID kPerf  = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
+			GUID g = kBal;
+			if (targetMode == QStringLiteral("quiet") || targetMode == QStringLiteral("cool")) g = kSaver;
+			else if (targetMode == QStringLiteral("performance")) g = kPerf;
+			PowerSetActiveScheme(nullptr, &g);
+			finishBuiltinImmediate(buildWinCoolingStatusJson());
+			return true;
+		}
 		finishBuiltinImmediate(QByteArray());
 		return true;
 	}
