@@ -6,6 +6,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -30,6 +31,8 @@
 #include <QUrl>
 #include <QUuid>
 #include <cmath>
+#include <cstddef>
+#include <functional>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -52,9 +55,12 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <powrprof.h>
+#include <powersetting.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <dxgi.h>
+#include <wtsapi32.h>
+#include <QWinEventNotifier>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -71,8 +77,16 @@ namespace {
 
 QQmlEngine* g_activeEngine = nullptr;
 QTimer* g_trimTimer = nullptr;
-QTimer* g_periodicTrimTimer = nullptr;
+bool g_desktopShellMode = false;
 HyprlandSingleton* g_hyprInstance = nullptr;
+PipewireSingleton* g_pipewireInstance = nullptr;
+// The SysEvents hub (GUI thread). Null until something first needs OS notifications.
+SysEvents* g_sysEvents = nullptr;
+
+// Display on and session unlocked. Reads the hub's cached state; never creates the hub.
+bool userPresentNow() {
+	return g_sysEvents ? g_sysEvents->userPresent() : true;
+}
 DesktopEntriesSingleton* g_desktopEntriesInstance = nullptr;
 QMutex g_iconCacheMutex;
 QHash<QString, QImage> g_iconCache;
@@ -83,7 +97,12 @@ int g_desktopClickPhysX = 0;
 int g_desktopClickPhysY = 0;
 bool g_desktopClickHasPhys = false;
 qint64 g_desktopClickMs = 0;
-std::atomic<bool> g_wmPollInFlight{false};
+
+// Monotonic milliseconds (never jumps with the wall clock; cheap).
+qint64 monoMs() {
+	static QElapsedTimer t = []() { QElapsedTimer e; e.start(); return e; }();
+	return t.elapsed();
+}
 
 QList<IpcHandler*>& ipcRegistry() {
 	static QList<IpcHandler*> reg;
@@ -145,6 +164,401 @@ QString obuntuBinDir() {
 	}
 	return obuntuRootDir() + QStringLiteral("\\bin");
 }
+
+// ============================================================================
+// DirWatch: file-change notifications for every FileView and FileCache entry in the process.
+//
+// Before: each FileView owned a QFileSystemWatcher, and each of those owns a Windows watcher thread
+// (26 of the shell's 38 threads). They watched whole directories, so any unrelated file written to a
+// busy one (%TEMP%, Obuntu\state) woke the watcher thread AND the GUI thread, which then stat()ed.
+//
+// Now: one thread and one ReadDirectoryChangesW per unique directory (I/O completion port). The kernel
+// reports file NAMES, so the watcher thread drops events for files nobody subscribed to and the GUI
+// thread is only woken for a file some FileView actually cares about.
+// Handles are opened with FILE_LIST_DIRECTORY only (read-only; nothing is ever written or followed).
+// ============================================================================
+QString watchKey(const QString& path) {
+	if (path.isEmpty()) return path;
+	return QDir::cleanPath(QDir::fromNativeSeparators(path));
+}
+
+class DirWatch {
+public:
+	// Called on the GUI thread. `dirGone` = the directory vanished: the subscription is over (id is dead).
+	using Callback = std::function<void(bool dirGone)>;
+
+	static DirWatch& get() {
+		static DirWatch* inst = new DirWatch();
+		return *inst;
+	}
+
+	// GUI thread. Watches one file (created / written / deleted / renamed). Returns 0 when its directory
+	// does not exist or cannot be opened; the caller simply tries again later, as the old code did.
+	quint64 watchFile(const QString& filePath, QObject* context, Callback cb) {
+#ifdef _WIN32
+		const QString key = watchKey(filePath);
+		const int slash = key.lastIndexOf(QLatin1Char('/'));
+		if (slash <= 0 || slash >= key.size() - 1 || !context) return 0;
+		const QString dirKey = key.left(slash).toLower();
+		const QString nameKey = key.mid(slash + 1).toLower();
+		Dir* d = nullptr;
+		{
+			QMutexLocker lock(&m_mutex);
+			d = m_dirs.value(dirKey, nullptr);
+		}
+		if (!d) {
+			if (!ensureThread()) return 0;
+			QString dirPath = key.left(slash);
+			if (dirPath.endsWith(QLatin1Char(':'))) dirPath += QLatin1Char('/'); // "C:" would mean the current directory on C:
+			const std::wstring native = QDir::toNativeSeparators(dirPath).toStdWString();
+			HANDLE h = CreateFileW(native.c_str(), FILE_LIST_DIRECTORY,
+			                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+			if (h == INVALID_HANDLE_VALUE) return 0;
+			d = new Dir();
+			d->dirKey = dirKey;
+			d->gen = ++m_nextGen;
+			d->handle = h;
+			if (!CreateIoCompletionPort(h, m_iocp, reinterpret_cast<ULONG_PTR>(d), 0)) {
+				CloseHandle(h);
+				delete d;
+				return 0;
+			}
+			{
+				QMutexLocker lock(&m_mutex);
+				m_dirs.insert(dirKey, d);
+				d->names[nameKey] = 1;
+			}
+			// The watcher thread issues every read (first one included) so a Dir has a single I/O owner.
+			PostQueuedCompletionStatus(m_iocp, kPacketArm, reinterpret_cast<ULONG_PTR>(d), nullptr);
+		} else {
+			QMutexLocker lock(&m_mutex);
+			++d->names[nameKey];
+		}
+		const quint64 id = ++m_nextId;
+		m_subs.insert(id, Sub{ dirKey, nameKey, QPointer<QObject>(context), std::move(cb) });
+		m_byFile[dirKey + QLatin1Char('/') + nameKey].append(id);
+		return id;
+#else
+		Q_UNUSED(filePath);
+		Q_UNUSED(context);
+		Q_UNUSED(cb);
+		return 0;
+#endif
+	}
+
+	// GUI thread.
+	void unwatch(quint64 id) {
+#ifdef _WIN32
+		auto it = m_subs.find(id);
+		if (it == m_subs.end()) return;
+		const QString dirKey = it->dirKey;
+		const QString nameKey = it->nameKey;
+		m_subs.erase(it);
+		const QString fileKey = dirKey + QLatin1Char('/') + nameKey;
+		auto bf = m_byFile.find(fileKey);
+		if (bf != m_byFile.end()) {
+			bf->removeAll(id);
+			if (bf->isEmpty()) m_byFile.erase(bf);
+		}
+		Dir* drop = nullptr;
+		{
+			QMutexLocker lock(&m_mutex);
+			Dir* d = m_dirs.value(dirKey, nullptr);
+			if (d) {
+				auto n = d->names.find(nameKey);
+				if (n != d->names.end() && --n.value() <= 0) d->names.erase(n);
+				if (d->names.isEmpty()) {
+					m_dirs.remove(dirKey);
+					drop = d;
+				}
+			}
+		}
+		if (drop) releaseDir(drop);
+#else
+		Q_UNUSED(id);
+#endif
+	}
+
+private:
+#ifdef _WIN32
+	struct Sub {
+		QString dirKey;
+		QString nameKey;
+		QPointer<QObject> context;
+		Callback cb;
+	};
+	struct Dir {
+		QString dirKey;                 // immutable
+		quint64 gen = 0;                // immutable
+		QHash<QString, int> names;      // m_mutex: lower-case file names with subscribers (refcounted)
+		std::atomic<bool> closing{false};
+		// --- watcher thread only ---
+		HANDLE handle = INVALID_HANDLE_VALUE;
+		OVERLAPPED ov{};
+		DWORD buf[4096] = {};           // 16 KB, DWORD-aligned as ReadDirectoryChangesW requires
+		bool pending = false;
+		bool freeOnCompletion = false;
+		int missStreak = 0;
+		ULONGLONG lastMissTick = 0;
+	};
+
+	// Packets the GUI thread posts to the port (told apart from I/O completions by a null OVERLAPPED).
+	static constexpr DWORD kPacketArm = 1;
+	static constexpr DWORD kPacketRelease = 2; // exactly one per Dir, always the last packet for it
+
+	DirWatch() = default;
+
+	bool ensureThread() {
+		if (m_iocp) return true;
+		m_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+		if (!m_iocp) return false;
+		std::thread([this]() { run(); }).detach();
+		return true;
+	}
+
+	// GUI thread: hand a Dir (already removed from m_dirs) to the watcher thread to close and free.
+	void releaseDir(Dir* d) {
+		d->closing.store(true);
+		PostQueuedCompletionStatus(m_iocp, kPacketRelease, reinterpret_cast<ULONG_PTR>(d), nullptr);
+	}
+
+	// GUI thread.
+	void deliver(const QString& dirKey, const QStringList& names, bool everything) {
+		QList<quint64> ids;
+		if (everything) {
+			for (auto it = m_subs.constBegin(); it != m_subs.constEnd(); ++it) {
+				if (it->dirKey == dirKey) ids.append(it.key());
+			}
+		} else {
+			for (const QString& n : names) ids += m_byFile.value(dirKey + QLatin1Char('/') + n);
+		}
+		for (const quint64 id : ids) {
+			auto it = m_subs.constFind(id);
+			if (it == m_subs.constEnd() || !it->context) continue;
+			const Callback cb = it->cb; // the callback may unwatch (and so invalidate `it`)
+			cb(false);
+		}
+	}
+
+	// GUI thread: the directory was deleted or its handle died. End every subscription in it.
+	void deliverGone(const QString& dirKey, quint64 gen) {
+		Dir* drop = nullptr;
+		{
+			QMutexLocker lock(&m_mutex);
+			Dir* d = m_dirs.value(dirKey, nullptr);
+			if (!d || d->gen != gen) return; // already replaced or released
+			m_dirs.remove(dirKey);
+			drop = d;
+		}
+		QList<Callback> cbs;
+		for (auto it = m_subs.begin(); it != m_subs.end();) {
+			if (it->dirKey == dirKey) {
+				if (it->context) cbs.append(it->cb);
+				m_byFile.remove(dirKey + QLatin1Char('/') + it->nameKey);
+				it = m_subs.erase(it);
+			} else {
+				++it;
+			}
+		}
+		releaseDir(drop);
+		for (const Callback& cb : cbs) cb(true);
+	}
+
+	// ---------------- watcher thread ----------------
+	bool arm(Dir* d) {
+		if (d->handle == INVALID_HANDLE_VALUE) return false;
+		std::memset(&d->ov, 0, sizeof(d->ov));
+		const BOOL ok = ReadDirectoryChangesW(
+			d->handle, d->buf, sizeof(d->buf), FALSE,
+			FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_CREATION,
+			nullptr, &d->ov, nullptr);
+		d->pending = (ok != FALSE);
+		return d->pending;
+	}
+
+	void closeHandleOf(Dir* d) {
+		if (d->handle != INVALID_HANDLE_VALUE) {
+			CloseHandle(d->handle);
+			d->handle = INVALID_HANDLE_VALUE;
+		}
+	}
+
+	void postGone(Dir* d) {
+		closeHandleOf(d);
+		if (auto* app = QCoreApplication::instance()) {
+			const QString dirKey = d->dirKey;
+			const quint64 gen = d->gen;
+			QMetaObject::invokeMethod(app, [dirKey, gen]() { DirWatch::get().deliverGone(dirKey, gen); }, Qt::QueuedConnection);
+		}
+	}
+
+	void run() {
+		for (;;) {
+			DWORD bytes = 0;
+			ULONG_PTR key = 0;
+			OVERLAPPED* ov = nullptr;
+			const BOOL ok = GetQueuedCompletionStatus(m_iocp, &bytes, &key, &ov, INFINITE);
+			Dir* d = reinterpret_cast<Dir*>(key);
+			if (!d) {
+				if (!ok && !ov) Sleep(50); // port error: never spin
+				continue;
+			}
+			if (!ov) {
+				// A packet posted by the GUI thread: start watching, or close and free.
+				if (bytes == kPacketRelease) {
+					if (d->pending) {
+						d->freeOnCompletion = true;
+						CancelIoEx(d->handle, &d->ov);
+					} else {
+						closeHandleOf(d);
+						delete d;
+					}
+				} else if (bytes == kPacketArm && !d->closing.load() && !d->pending && !arm(d)) {
+					postGone(d);
+				}
+				continue;
+			}
+			// A ReadDirectoryChangesW completed.
+			d->pending = false;
+			if (d->freeOnCompletion) {
+				closeHandleOf(d);
+				delete d;
+				continue;
+			}
+			if (d->closing.load()) continue; // the release packet is on its way; it will close and free
+			if (!ok) {
+				postGone(d); // directory deleted / volume gone
+				continue;
+			}
+			QStringList hits;
+			bool everything = false;
+			if (bytes == 0) {
+				everything = true; // more changes than fit the buffer: every subscriber re-checks its file
+			} else {
+				QMutexLocker lock(&m_mutex);
+				const BYTE* base = reinterpret_cast<const BYTE*>(d->buf);
+				DWORD off = 0;
+				while (off + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= bytes) {
+					const auto* fni = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(base + off);
+					const DWORD nameBytes = fni->FileNameLength;
+					if (off + offsetof(FILE_NOTIFY_INFORMATION, FileName) + nameBytes > bytes) break;
+					const QString name = QString::fromWCharArray(fni->FileName, static_cast<int>(nameBytes / sizeof(WCHAR))).toLower();
+					if (d->names.contains(name) && !hits.contains(name)) hits.append(name);
+					if (fni->NextEntryOffset == 0) break;
+					off += fni->NextEntryOffset;
+				}
+			}
+			if (everything || !hits.isEmpty()) {
+				d->missStreak = 0;
+				if (auto* app = QCoreApplication::instance()) {
+					const QString dirKey = d->dirKey;
+					QMetaObject::invokeMethod(app, [dirKey, hits, everything]() {
+						DirWatch::get().deliver(dirKey, hits, everything);
+					}, Qt::QueuedConnection);
+				}
+			} else {
+				// Unrelated churn (an installer unpacking into %TEMP%...): let the kernel batch it instead of
+				// waking once per file. Only after several misses in a row, so a lone event is never delayed.
+				const ULONGLONG now = GetTickCount64();
+				d->missStreak = (now - d->lastMissTick < 250) ? d->missStreak + 1 : 1;
+				d->lastMissTick = now;
+				if (d->missStreak >= 4) Sleep(25);
+			}
+			if (!arm(d)) postGone(d);
+		}
+	}
+
+	QMutex m_mutex;
+	QHash<QString, Dir*> m_dirs; // m_mutex
+	HANDLE m_iocp = nullptr;
+	// GUI thread only
+	QHash<quint64, Sub> m_subs;
+	QHash<QString, QList<quint64>> m_byFile;
+	quint64 m_nextId = 0;
+	quint64 m_nextGen = 0;
+#endif
+};
+
+// ============================================================================
+// FileCache: small state files the QML timers ask for again and again (notify.json every 20 s,
+// usage-bar.json every 15 s, awake / AI markers every 5 s). Each one is watched through DirWatch; while
+// it is untouched a read costs no syscall at all, and after a change it costs one stat plus one read.
+// ============================================================================
+struct CachedFile {
+	QByteArray data;
+	bool exists = false;
+	bool hasData = false;
+	bool primed = false;
+	bool dirty = true;
+	quint64 watchId = 0;
+	qint64 mtimeMs = -1;
+	qint64 size = -1;
+	qint64 lastStatMs = 0;
+	qint64 nextWatchTryMs = 0;
+};
+
+class FileCache {
+public:
+	static FileCache& get() {
+		static FileCache* inst = new FileCache();
+		return *inst;
+	}
+	const CachedFile& entry(const QString& path, bool wantData) {
+		const QString key = watchKey(path);
+		CachedFile& e = m_files[key];
+		const qint64 now = monoMs();
+		if (!e.watchId && now >= e.nextWatchTryMs) {
+			e.nextWatchTryMs = now + 10000;
+			e.watchId = DirWatch::get().watchFile(key, QCoreApplication::instance(), [this, key](bool dirGone) {
+				auto it = m_files.find(key);
+				if (it == m_files.end()) return;
+				it->dirty = true;
+				if (dirGone) it->watchId = 0;
+			});
+			if (e.watchId) e.dirty = true;
+		}
+		const bool needData = wantData && e.exists && !e.hasData;
+		// Unwatched (its directory is missing): look every time, like the old code did.
+		// Watched and untouched: trust the cache; re-validated once a minute as a safety net.
+		if (e.primed && e.watchId && !e.dirty && !needData && (now - e.lastStatMs) < 60000) return e;
+		e.dirty = false;
+		e.lastStatMs = now;
+		const QFileInfo fi(key);
+		if (!fi.isFile()) {
+			e.exists = false;
+			e.hasData = false;
+			e.data.clear();
+			e.mtimeMs = -1;
+			e.size = -1;
+		} else {
+			const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
+			const qint64 sz = fi.size();
+			const bool changed = !e.primed || !e.exists || mtime != e.mtimeMs || sz != e.size;
+			e.exists = true;
+			e.mtimeMs = mtime;
+			e.size = sz;
+			if (changed) {
+				e.hasData = false;
+				e.data.clear();
+			}
+			if (wantData && !e.hasData) {
+				QFile f(key);
+				if (f.open(QIODevice::ReadOnly)) {
+					// These are tiny JSON / marker files; never slurp something unexpectedly huge into the shell.
+					e.data = f.read(4 * 1024 * 1024);
+					e.hasData = true;
+				}
+			}
+		}
+		e.primed = true;
+		return e;
+	}
+	QByteArray read(const QString& path) { return entry(path, true).data; }
+	bool exists(const QString& path) { return entry(path, false).exists; }
+private:
+	QHash<QString, CachedFile> m_files;
+};
 
 bool tryHandleInProcessIpcCommand(const QString& cmd, const QStringList& args) {
 	if (cmd != QStringLiteral("qs") && cmd != QStringLiteral("quickshell")) return false;
@@ -2044,7 +2458,299 @@ bool isWindowsSessionLocked() {
 	return locked;
 }
 
-QString queryWindowsVolumeText() {
+// ============================================================================
+// AudioWatch: Core Audio tells us when the default endpoint's volume / mute changes and when the
+// default device or the device list changes (IAudioEndpointVolumeCallback + IMMNotificationClient).
+// The TopBar's 5 s status tick and Pipewire.defaultAudioSink then read a cached value: no COM
+// activation, no RPC to audiosrv, nothing at all while the volume is not moving.
+// The callbacks arrive on Core Audio's own threads; they only store the value and post one wakeup.
+// ============================================================================
+void audioWatchDeliver();
+
+struct AudioFlowState {
+	bool valid = false;
+	float volume = 0.0f;
+	bool muted = false;
+};
+
+class AudioWatch {
+public:
+	enum Result { Unavailable = -1, NoDevice = 0, Ok = 1 };
+
+	static AudioWatch& get() {
+		static AudioWatch* inst = new AudioWatch();
+		return *inst;
+	}
+
+	// --- any thread (Core Audio callbacks) ---
+	void onVolume(bool render, float volume, bool muted) {
+		{
+			QMutexLocker lock(&m_mutex);
+			AudioFlowState& st = render ? m_render : m_capture;
+			st.valid = true;
+			st.volume = volume;
+			st.muted = muted;
+		}
+		m_volFlag.store(true);
+		post();
+	}
+	void onTopology(bool deviceListChanged) {
+		m_rebind.store(true);
+		(deviceListChanged ? m_devFlag : m_defFlag).store(true);
+		post();
+	}
+
+	// --- GUI thread ---
+	// Binds on first use, rebinds after a default-device change, re-validates once a minute. Cheap otherwise.
+	bool ensure() {
+		if (m_shutdown) return false;
+		const qint64 now = monoMs();
+		if (!m_enum) {
+			if (now < m_nextTryMs) return false;
+			m_nextTryMs = now + 15000;
+			if (!m_comInit) {
+				// Held for the life of the process: the endpoint interfaces below live as long as the shell does.
+				CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+				m_comInit = true;
+			}
+			IMMDeviceEnumerator* pEnum = nullptr;
+			if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+			                            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum))) || !pEnum) {
+				return false;
+			}
+			m_enum = pEnum;
+			m_enum->RegisterEndpointNotificationCallback(&m_devCb);
+			if (!m_quitHooked) {
+				m_quitHooked = true;
+				if (auto* app = QCoreApplication::instance()) {
+					QObject::connect(app, &QCoreApplication::aboutToQuit, app, []() { AudioWatch::get().shutdown(); });
+				}
+			}
+			m_rebind.store(true);
+		}
+		if (m_rebind.exchange(false)) {
+			bind(true);
+			bind(false);
+			m_lastVerifyMs = now;
+		} else if (now - m_lastVerifyMs > 60000) {
+			m_lastVerifyMs = now;
+			verify();
+		}
+		return true;
+	}
+
+	Result snapshot(bool render, qreal& vol, bool& muted) {
+		if (!ensure()) return Unavailable;
+		QMutexLocker lock(&m_mutex);
+		const AudioFlowState& st = render ? m_render : m_capture;
+		if (!st.valid) return NoDevice;
+		vol = qBound(0.0, static_cast<qreal>(st.volume), 1.0);
+		muted = st.muted;
+		return Ok;
+	}
+
+	QString defaultId(bool render) {
+		QMutexLocker lock(&m_mutex);
+		return render ? m_renderId : m_captureId;
+	}
+
+	void takeFlags(bool& vol, bool& def, bool& dev) {
+		m_posted.store(false);
+		vol = m_volFlag.exchange(false);
+		def = m_defFlag.exchange(false);
+		dev = m_devFlag.exchange(false);
+	}
+
+	void shutdown() {
+		m_shutdown = true;
+		releaseAll();
+	}
+
+private:
+	class VolumeCallback final : public IAudioEndpointVolumeCallback {
+	public:
+		explicit VolumeCallback(bool render) : m_isRender(render) {}
+		STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+			if (!ppv) return E_POINTER;
+			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IAudioEndpointVolumeCallback))) {
+				*ppv = static_cast<IAudioEndpointVolumeCallback*>(this);
+				return S_OK;
+			}
+			*ppv = nullptr;
+			return E_NOINTERFACE;
+		}
+		// Owned by the process-lifetime AudioWatch: COM reference counts are not used to free it.
+		STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+		STDMETHODIMP_(ULONG) Release() override { return 1; }
+		STDMETHODIMP OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
+			if (data) AudioWatch::get().onVolume(m_isRender, data->fMasterVolume, data->bMuted != FALSE);
+			return S_OK;
+		}
+	private:
+		bool m_isRender;
+	};
+
+	class DeviceCallback final : public IMMNotificationClient {
+	public:
+		STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+			if (!ppv) return E_POINTER;
+			if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+				*ppv = static_cast<IMMNotificationClient*>(this);
+				return S_OK;
+			}
+			*ppv = nullptr;
+			return E_NOINTERFACE;
+		}
+		STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+		STDMETHODIMP_(ULONG) Release() override { return 1; }
+		STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { AudioWatch::get().onTopology(true); return S_OK; }
+		STDMETHODIMP OnDeviceAdded(LPCWSTR) override { AudioWatch::get().onTopology(true); return S_OK; }
+		STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { AudioWatch::get().onTopology(true); return S_OK; }
+		STDMETHODIMP OnDefaultDeviceChanged(EDataFlow, ERole role, LPCWSTR) override {
+			if (role == eConsole) AudioWatch::get().onTopology(false);
+			return S_OK;
+		}
+		// Fires for every property write (very chatty); nothing we show depends on it.
+		STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+	};
+
+	AudioWatch() : m_renderCb(true), m_captureCb(false) {}
+
+	void post() {
+		if (m_posted.exchange(true)) return;
+		if (auto* app = QCoreApplication::instance()) {
+			QMetaObject::invokeMethod(app, []() { audioWatchDeliver(); }, Qt::QueuedConnection);
+		}
+	}
+
+	void bind(bool render) {
+		IAudioEndpointVolume*& vol = render ? m_renderVol : m_captureVol;
+		VolumeCallback& cb = render ? m_renderCb : m_captureCb;
+		if (vol) {
+			vol->UnregisterControlChangeNotify(&cb);
+			vol->Release();
+			vol = nullptr;
+		}
+		QString id;
+		AudioFlowState st;
+		IMMDevice* pDev = nullptr;
+		if (m_enum && SUCCEEDED(m_enum->GetDefaultAudioEndpoint(render ? eRender : eCapture, eConsole, &pDev)) && pDev) {
+			LPWSTR wid = nullptr;
+			if (SUCCEEDED(pDev->GetId(&wid)) && wid) {
+				id = QString::fromWCharArray(wid);
+				CoTaskMemFree(wid);
+			}
+			IAudioEndpointVolume* pVol = nullptr;
+			if (SUCCEEDED(pDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+			                             reinterpret_cast<void**>(&pVol))) && pVol) {
+				vol = pVol;
+				// Subscribe first, read second: a change that lands in between is then never missed.
+				vol->RegisterControlChangeNotify(&cb);
+				BOOL m = FALSE;
+				float sc = 0.0f;
+				if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&sc)) && SUCCEEDED(vol->GetMute(&m))) {
+					st.valid = true;
+					st.volume = sc;
+					st.muted = (m != FALSE);
+				}
+			}
+			pDev->Release();
+		}
+		QMutexLocker lock(&m_mutex);
+		(render ? m_render : m_capture) = st;
+		(render ? m_renderId : m_captureId) = id;
+	}
+
+	// Safety net for a lost callback or an audiosrv restart: re-read through the interface we already hold.
+	void verify() {
+		bool broken = false;
+		bool changed = false;
+		for (const bool render : { true, false }) {
+			IAudioEndpointVolume* vol = render ? m_renderVol : m_captureVol;
+			if (!vol) continue;
+			BOOL m = FALSE;
+			float sc = 0.0f;
+			if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&sc)) && SUCCEEDED(vol->GetMute(&m))) {
+				QMutexLocker lock(&m_mutex);
+				AudioFlowState& st = render ? m_render : m_capture;
+				if (!st.valid || st.muted != (m != FALSE) || std::fabs(st.volume - sc) > 0.0005f) {
+					st.valid = true;
+					st.volume = sc;
+					st.muted = (m != FALSE);
+					changed = true;
+				}
+			} else {
+				broken = true;
+			}
+		}
+		if (broken) {
+			releaseAll();
+			m_nextTryMs = monoMs() + 2000;
+			m_defFlag.store(true);
+			post();
+		} else if (changed) {
+			m_volFlag.store(true);
+			post();
+		}
+	}
+
+	void releaseAll() {
+		if (m_renderVol) {
+			m_renderVol->UnregisterControlChangeNotify(&m_renderCb);
+			m_renderVol->Release();
+			m_renderVol = nullptr;
+		}
+		if (m_captureVol) {
+			m_captureVol->UnregisterControlChangeNotify(&m_captureCb);
+			m_captureVol->Release();
+			m_captureVol = nullptr;
+		}
+		if (m_enum) {
+			m_enum->UnregisterEndpointNotificationCallback(&m_devCb);
+			m_enum->Release();
+			m_enum = nullptr;
+		}
+		QMutexLocker lock(&m_mutex);
+		m_render = AudioFlowState{};
+		m_capture = AudioFlowState{};
+		m_renderId.clear();
+		m_captureId.clear();
+	}
+
+	QMutex m_mutex;
+	AudioFlowState m_render;
+	AudioFlowState m_capture;
+	QString m_renderId;
+	QString m_captureId;
+	std::atomic<bool> m_rebind{false};
+	std::atomic<bool> m_posted{false};
+	std::atomic<bool> m_volFlag{false};
+	std::atomic<bool> m_defFlag{false};
+	std::atomic<bool> m_devFlag{false};
+	// GUI thread only below
+	VolumeCallback m_renderCb;
+	VolumeCallback m_captureCb;
+	DeviceCallback m_devCb;
+	IMMDeviceEnumerator* m_enum = nullptr;
+	IAudioEndpointVolume* m_renderVol = nullptr;
+	IAudioEndpointVolume* m_captureVol = nullptr;
+	qint64 m_nextTryMs = 0;
+	qint64 m_lastVerifyMs = 0;
+	bool m_comInit = false;
+	bool m_quitHooked = false;
+	bool m_shutdown = false;
+};
+
+void audioWatchDeliver() {
+	AudioWatch& aw = AudioWatch::get();
+	bool vol = false, def = false, dev = false;
+	aw.takeFlags(vol, def, dev);
+	aw.ensure();
+	if (g_pipewireInstance) g_pipewireInstance->onAudioWatch(vol, def, dev);
+}
+
+// One-shot query (the pre-AudioWatch code path): only used while Core Audio notifications are unavailable.
+QString queryWindowsVolumeTextOnce() {
 	HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 	bool needUninit = SUCCEEDED(hrInit);
 	QString out;
@@ -2070,6 +2776,21 @@ QString queryWindowsVolumeText() {
 	}
 	if (needUninit) CoUninitialize();
 	return out;
+}
+
+QString queryWindowsVolumeText() {
+	qreal vol = 0.0;
+	bool muted = false;
+	switch (AudioWatch::get().snapshot(true, vol, muted)) {
+	case AudioWatch::Ok:
+		if (muted) return QStringLiteral("MUTE");
+		return QStringLiteral("%1%").arg(qBound(0, static_cast<int>(std::lround(vol * 100.0)), 100));
+	case AudioWatch::NoDevice:
+		return QString();
+	case AudioWatch::Unavailable:
+		break;
+	}
+	return queryWindowsVolumeTextOnce();
 }
 
 bool queryEndpointVolume(const QString& deviceId, bool isSink, qreal& outVol, bool& outMuted) {
@@ -2143,78 +2864,192 @@ void setEndpointVolume(const QString& deviceId, bool isSink, qreal vol, bool app
 	if (needUninit) CoUninitialize();
 }
 
-void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp) {
-	netText.clear();
-	tsState.clear();
-	vpnUp = false;
+// ============================================================================
+// NetWatch: the TopBar's network text (SSID / "Wired"), Tailscale and VPN state.
+// Windows tells us when an interface or address changes (NotifyIpInterfaceChange,
+// NotifyUnicastIpAddressChange) and when Wi-Fi connects/disconnects (WlanRegisterNotification); the
+// 5 s status tick then re-queries only after such a change. One WLAN client handle is kept open
+// instead of being opened and closed on every tick. A 60 s re-query remains as a safety net.
+// ============================================================================
+class NetWatch {
+public:
+	static NetWatch& get() {
+		static NetWatch* inst = new NetWatch();
+		return *inst;
+	}
 
-	DWORD ver = 0;
-	HANDLE hClient = nullptr;
-	if (WlanOpenHandle(2, nullptr, &ver, &hClient) == ERROR_SUCCESS && hClient) {
-		PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
-		if (WlanEnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
-			for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
-				const auto& info = pIfList->InterfaceInfo[i];
-				if (info.isState != wlan_interface_state_connected) continue;
-				DWORD dataSize = 0;
-				PWLAN_CONNECTION_ATTRIBUTES pAttr = nullptr;
-				WLAN_OPCODE_VALUE_TYPE opType = wlan_opcode_value_type_invalid;
-				if (WlanQueryInterface(hClient, &info.InterfaceGuid, wlan_intf_opcode_current_connection,
-				                       nullptr, &dataSize, reinterpret_cast<PVOID*>(&pAttr), &opType) == ERROR_SUCCESS && pAttr) {
-					const auto& ssid = pAttr->wlanAssociationAttributes.dot11Ssid;
-					if (ssid.uSSIDLength > 0 && ssid.uSSIDLength <= DOT11_SSID_MAX_LENGTH) {
-						netText = QString::fromUtf8(reinterpret_cast<const char*>(ssid.ucSSID),
-						                            static_cast<int>(ssid.uSSIDLength)).trimmed();
+	// GUI thread.
+	void query(QString& netText, QString& tsState, bool& vpnUp) {
+		const qint64 now = monoMs();
+		ensureRegistered();
+		const qint64 ttl = m_registered ? 60000 : 4000;
+		// Nobody is looking (display off / locked): keep the last answer, refresh on the first tick after resume.
+		const bool fresh = m_valid && (!userPresentNow() || (!m_dirty.load() && (now - m_lastQueryMs) < ttl));
+		if (!fresh) {
+			m_dirty.store(false);
+			m_lastQueryMs = now;
+			requery(now);
+			m_valid = true;
+		}
+		netText = m_netText;
+		tsState = m_tsState;
+		vpnUp = m_vpnUp;
+	}
+
+	void shutdown() {
+		if (m_ifaceHandle) { CancelMibChangeNotify2(m_ifaceHandle); m_ifaceHandle = nullptr; }
+		if (m_addrHandle) { CancelMibChangeNotify2(m_addrHandle); m_addrHandle = nullptr; }
+		closeWlan();
+		m_registered = false;
+		m_shutdown = true;
+	}
+
+private:
+	static void WINAPI ifaceChanged(PVOID ctx, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
+		if (ctx) static_cast<NetWatch*>(ctx)->m_dirty.store(true);
+	}
+	static void WINAPI addrChanged(PVOID ctx, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) {
+		if (ctx) static_cast<NetWatch*>(ctx)->m_dirty.store(true);
+	}
+	static void WINAPI wlanChanged(PWLAN_NOTIFICATION_DATA, PVOID ctx) {
+		if (ctx) static_cast<NetWatch*>(ctx)->m_dirty.store(true);
+	}
+
+	void ensureRegistered() {
+		if (m_registered || m_shutdown) return;
+		const bool okIface = m_ifaceHandle
+			|| NotifyIpInterfaceChange(AF_UNSPEC, &NetWatch::ifaceChanged, this, FALSE, &m_ifaceHandle) == NO_ERROR;
+		const bool okAddr = m_addrHandle
+			|| NotifyUnicastIpAddressChange(AF_UNSPEC, &NetWatch::addrChanged, this, FALSE, &m_addrHandle) == NO_ERROR;
+		m_registered = okIface && okAddr;
+		if (m_registered) {
+			if (auto* app = QCoreApplication::instance()) {
+				QObject::connect(app, &QCoreApplication::aboutToQuit, app, []() { NetWatch::get().shutdown(); });
+			}
+		}
+	}
+
+	void closeWlan() {
+		if (m_wlan) {
+			WlanCloseHandle(m_wlan, nullptr);
+			m_wlan = nullptr;
+		}
+	}
+
+	void ensureWlan(qint64 now) {
+		if (m_wlan || m_shutdown || now < m_wlanRetryMs) return;
+		DWORD ver = 0;
+		HANDLE h = nullptr;
+		if (WlanOpenHandle(2, nullptr, &ver, &h) == ERROR_SUCCESS && h) {
+			m_wlan = h;
+			WlanRegisterNotification(m_wlan, WLAN_NOTIFICATION_SOURCE_ACM, TRUE,
+			                         &NetWatch::wlanChanged, this, nullptr, nullptr);
+		} else {
+			// No WLAN service (desktop PC / VM): this used to be retried on every 5 s tick.
+			m_wlanRetryMs = now + 60000;
+		}
+	}
+
+	void requery(qint64 now) {
+		QString netText;
+		QString tsState;
+		bool vpnUp = false;
+
+		ensureWlan(now);
+		if (m_wlan) {
+			HANDLE hClient = m_wlan;
+			PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+			const DWORD rc = WlanEnumInterfaces(hClient, nullptr, &pIfList);
+			if (rc == ERROR_SUCCESS && pIfList) {
+				for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+					const auto& info = pIfList->InterfaceInfo[i];
+					if (info.isState != wlan_interface_state_connected) continue;
+					DWORD dataSize = 0;
+					PWLAN_CONNECTION_ATTRIBUTES pAttr = nullptr;
+					WLAN_OPCODE_VALUE_TYPE opType = wlan_opcode_value_type_invalid;
+					if (WlanQueryInterface(hClient, &info.InterfaceGuid, wlan_intf_opcode_current_connection,
+					                       nullptr, &dataSize, reinterpret_cast<PVOID*>(&pAttr), &opType) == ERROR_SUCCESS && pAttr) {
+						const auto& ssid = pAttr->wlanAssociationAttributes.dot11Ssid;
+						if (ssid.uSSIDLength > 0 && ssid.uSSIDLength <= DOT11_SSID_MAX_LENGTH) {
+							netText = QString::fromUtf8(reinterpret_cast<const char*>(ssid.ucSSID),
+							                            static_cast<int>(ssid.uSSIDLength)).trimmed();
+						}
+						WlanFreeMemory(pAttr);
+						if (!netText.isEmpty()) break;
 					}
-					WlanFreeMemory(pAttr);
-					if (!netText.isEmpty()) break;
 				}
-			}
-			WlanFreeMemory(pIfList);
-		}
-		WlanCloseHandle(hClient, nullptr);
-	}
-
-	ULONG bufLen = 16384;
-	QByteArray buf(static_cast<int>(bufLen), '\0');
-	auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-	if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-	                         nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
-		buf.resize(static_cast<int>(bufLen));
-		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-	}
-	if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-	                         nullptr, addrs, &bufLen) == NO_ERROR) {
-		for (auto* a = addrs; a != nullptr; a = a->Next) {
-			if (a->OperStatus != IfOperStatusUp) continue;
-			const QString friendly = a->FriendlyName ? QString::fromWCharArray(a->FriendlyName) : QString();
-			const QString desc = a->Description ? QString::fromWCharArray(a->Description) : QString();
-			const QString combined = (friendly + QLatin1Char(' ') + desc).toLower();
-
-			if (combined.contains(QStringLiteral("tailscale"))) {
-				tsState = QStringLiteral("Running");
-				continue;
-			}
-			if (combined.contains(QStringLiteral("wireguard"))
-			    || combined.contains(QStringLiteral("openvpn"))
-			    || combined.contains(QStringLiteral("wintun"))
-			    || combined.contains(QStringLiteral("vpn"))
-			    || a->IfType == IF_TYPE_PPP) {
-				vpnUp = true;
-				continue;
-			}
-			if (netText.isEmpty() && a->IfType == IF_TYPE_ETHERNET_CSMACD
-			    && !combined.contains(QStringLiteral("vethernet"))
-			    && !combined.contains(QStringLiteral("wsl"))
-			    && !combined.contains(QStringLiteral("virtual"))
-			    && !combined.contains(QStringLiteral("bluetooth"))
-			    && !combined.contains(QStringLiteral("hyper-v"))) {
-				if (a->FirstUnicastAddress != nullptr) {
-					netText = QStringLiteral("Wired");
-				}
+				WlanFreeMemory(pIfList);
+			} else if (rc != ERROR_SUCCESS) {
+				// The WLAN service restarted or the handle died: reopen on a later tick.
+				closeWlan();
+				m_wlanRetryMs = now + 10000;
 			}
 		}
+
+		ULONG bufLen = 16384;
+		QByteArray buf(static_cast<int>(bufLen), '\0');
+		auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+		if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+		                         nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+			buf.resize(static_cast<int>(bufLen));
+			addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+		}
+		if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+		                         nullptr, addrs, &bufLen) == NO_ERROR) {
+			for (auto* a = addrs; a != nullptr; a = a->Next) {
+				if (a->OperStatus != IfOperStatusUp) continue;
+				const QString friendly = a->FriendlyName ? QString::fromWCharArray(a->FriendlyName) : QString();
+				const QString desc = a->Description ? QString::fromWCharArray(a->Description) : QString();
+				const QString combined = (friendly + QLatin1Char(' ') + desc).toLower();
+
+				if (combined.contains(QStringLiteral("tailscale"))) {
+					tsState = QStringLiteral("Running");
+					continue;
+				}
+				if (combined.contains(QStringLiteral("wireguard"))
+				    || combined.contains(QStringLiteral("openvpn"))
+				    || combined.contains(QStringLiteral("wintun"))
+				    || combined.contains(QStringLiteral("vpn"))
+				    || a->IfType == IF_TYPE_PPP) {
+					vpnUp = true;
+					continue;
+				}
+				if (netText.isEmpty() && a->IfType == IF_TYPE_ETHERNET_CSMACD
+				    && !combined.contains(QStringLiteral("vethernet"))
+				    && !combined.contains(QStringLiteral("wsl"))
+				    && !combined.contains(QStringLiteral("virtual"))
+				    && !combined.contains(QStringLiteral("bluetooth"))
+				    && !combined.contains(QStringLiteral("hyper-v"))) {
+					if (a->FirstUnicastAddress != nullptr) {
+						netText = QStringLiteral("Wired");
+					}
+				}
+			}
+		}
+
+		m_netText = netText;
+		m_tsState = tsState;
+		m_vpnUp = vpnUp;
 	}
+
+	NetWatch() = default;
+	std::atomic<bool> m_dirty{true};
+	// GUI thread only below
+	HANDLE m_ifaceHandle = nullptr;
+	HANDLE m_addrHandle = nullptr;
+	HANDLE m_wlan = nullptr;
+	qint64 m_wlanRetryMs = 0;
+	qint64 m_lastQueryMs = 0;
+	bool m_registered = false;
+	bool m_shutdown = false;
+	bool m_valid = false;
+	QString m_netText;
+	QString m_tsState;
+	bool m_vpnUp = false;
+};
+
+void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp) {
+	NetWatch::get().query(netText, tsState, vpnUp);
 }
 
 void queryWindowsBattery(QString& batPct, QString& batStatus) {
@@ -2673,18 +3508,336 @@ QString evalObuntuStateToken(const QString& cmd) {
 } // namespace
 
 // ============================================================================
-// Global memory trim & Linux path mapping helpers
+// SysEvents (OS notification hub; see qs_windows.h)
 // ============================================================================
+#ifdef _WIN32
+namespace {
+
+// Defined by hand (no INITGUID) like the other GUIDs in this file.
+const GUID kGuidConsoleDisplayState = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+const GUID kGuidAcDcPowerSource     = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
+const GUID kGuidBatteryPctRemaining = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } };
+
+// Hidden top-level window: the only way to receive WM_WTSSESSION_CHANGE and the WM_SETTINGCHANGE /
+// WM_DISPLAYCHANGE broadcasts. Any same-user process can post these messages, so they are treated as
+// "something may have changed" and nothing else: no parameter is trusted, no pointer is dereferenced.
+LRESULT CALLBACK sysEventsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	switch (msg) {
+	case WM_WTSSESSION_CHANGE:
+	case WM_SETTINGCHANGE:
+	case WM_DISPLAYCHANGE:
+		if (g_sysEvents) g_sysEvents->onNativeMessage(static_cast<quint32>(msg), static_cast<quint64>(wp));
+		return 0;
+	case WM_CLOSE:
+		return 0; // the hub lives as long as the shell; nobody gets to close it
+	default:
+		break;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CALLBACK sysDesktopSwitchProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+	if (event == EVENT_SYSTEM_DESKTOPSWITCH && g_sysEvents) g_sysEvents->onDesktopSwitch();
+}
+
+// Power callbacks come straight from the kernel power manager on a system thread (they are not window
+// messages, so other processes cannot forge them). Hop to the GUI thread before touching anything.
+ULONG CALLBACK sysPowerSettingProc(PVOID, ULONG type, PVOID setting) {
+	if (type != PBT_POWERSETTINGCHANGE || !setting) return 0;
+	const auto* ps = static_cast<const POWERBROADCAST_SETTING*>(setting);
+	if (ps->DataLength < sizeof(DWORD)) return 0;
+	DWORD value = 0;
+	std::memcpy(&value, ps->Data, sizeof(DWORD));
+	int which = -1;
+	if (IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState)) which = 0;
+	else if (IsEqualGUID(ps->PowerSetting, kGuidAcDcPowerSource)) which = 1;
+	else if (IsEqualGUID(ps->PowerSetting, kGuidBatteryPctRemaining)) which = 2;
+	if (which < 0) return 0;
+	if (auto* app = QCoreApplication::instance()) {
+		const quint32 v = static_cast<quint32>(value);
+		QMetaObject::invokeMethod(app, [which, v]() {
+			if (g_sysEvents) g_sysEvents->onPowerSetting(which, v);
+		}, Qt::QueuedConnection);
+	}
+	return 0;
+}
+
+ULONG CALLBACK sysSuspendResumeProc(PVOID, ULONG type, PVOID) {
+	if (type != PBT_APMRESUMEAUTOMATIC && type != PBT_APMRESUMESUSPEND) return 0;
+	if (auto* app = QCoreApplication::instance()) {
+		QMetaObject::invokeMethod(app, []() {
+			if (g_sysEvents) g_sysEvents->onResume();
+		}, Qt::QueuedConnection);
+	}
+	return 0;
+}
+
+} // namespace
+#endif
+
+SysEvents* SysEvents::instance() {
+	if (!g_sysEvents) {
+		g_sysEvents = new SysEvents(QCoreApplication::instance());
+	}
+	return g_sysEvents;
+}
+
+SysEvents::SysEvents(QObject* parent) : QObject(parent) {
+	g_sysEvents = this;
+#ifdef _WIN32
+	m_locked = isWindowsSessionLocked();
+
+	HINSTANCE hInst = GetModuleHandleW(nullptr);
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = sysEventsWndProc;
+	wc.hInstance = hInst;
+	wc.lpszClassName = L"ObuntuQsSysEvents";
+	RegisterClassExW(&wc);
+	// Never shown, never activated, zero-sized. Top-level (not message-only) so it receives broadcasts.
+	m_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+	                         0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+
+	tryRegisterSessionNotifications();
+	// Desktop switches cover what WTS does not: the UAC secure desktop and Ctrl+Alt+Del.
+	m_winEventHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
+	                                 sysDesktopSwitchProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+	m_desktopHook = (m_winEventHook != nullptr);
+
+	static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS powerParams{ sysPowerSettingProc, nullptr };
+	const GUID* settings[3] = { &kGuidConsoleDisplayState, &kGuidAcDcPowerSource, &kGuidBatteryPctRemaining };
+	for (int i = 0; i < 3; ++i) {
+		HPOWERNOTIFY h = nullptr;
+		if (PowerSettingRegisterNotification(settings[i], DEVICE_NOTIFY_CALLBACK, &powerParams, &h) == ERROR_SUCCESS) {
+			m_powerHandles[i] = h;
+		}
+	}
+	static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS resumeParams{ sysSuspendResumeProc, nullptr };
+	m_suspendHandle = RegisterSuspendResumeNotification(&resumeParams, DEVICE_NOTIFY_CALLBACK);
+#endif
+
+	// One slow, whole-second-aligned tick shared by every safety net in the process.
+	m_heartbeat.setTimerType(Qt::VeryCoarseTimer);
+	m_heartbeat.setInterval(kHeartbeatMs);
+	connect(&m_heartbeat, &QTimer::timeout, this, [this]() {
+		if (!m_wtsRegistered) tryRegisterSessionNotifications();
+		recheckLock();
+		emit heartbeat();
+	});
+	m_heartbeat.start();
+
+	// Only while an event source is missing: the old poll cadence (5 s <= the previous 6 s), so lock
+	// detection is never less reliable than before.
+	m_lockFallback.setTimerType(Qt::VeryCoarseTimer);
+	m_lockFallback.setInterval(5000);
+	connect(&m_lockFallback, &QTimer::timeout, this, [this]() { recheckLock(); });
+	if (!(m_wtsRegistered && m_desktopHook)) m_lockFallback.start();
+
+	// After a hint the input desktop may take a moment to switch: look again at 0.25 s, 1 s and 3.1 s.
+	m_settle.setSingleShot(true);
+	connect(&m_settle, &QTimer::timeout, this, [this]() {
+		recheckLock();
+		static const int kNext[] = { 750, 2100 };
+		if (m_settleStep < 2) m_settle.start(kNext[m_settleStep++]);
+	});
+
+	m_workAreaDebounce.setSingleShot(true);
+	m_workAreaDebounce.setInterval(250);
+	connect(&m_workAreaDebounce, &QTimer::timeout, this, [this]() { emit workAreaMaybeChanged(); });
+
+	if (auto* app = QCoreApplication::instance()) {
+		connect(app, &QCoreApplication::aboutToQuit, this, [this]() { unregisterOsCallbacks(); });
+	}
+}
+
+SysEvents::~SysEvents() {
+	unregisterOsCallbacks();
+#ifdef _WIN32
+	if (m_hwnd) {
+		DestroyWindow(static_cast<HWND>(m_hwnd));
+		m_hwnd = nullptr;
+	}
+#endif
+	if (g_sysEvents == this) g_sysEvents = nullptr;
+}
+
+void SysEvents::unregisterOsCallbacks() {
+#ifdef _WIN32
+	for (auto& h : m_powerHandles) {
+		if (h) {
+			PowerSettingUnregisterNotification(static_cast<HPOWERNOTIFY>(h));
+			h = nullptr;
+		}
+	}
+	if (m_suspendHandle) {
+		UnregisterSuspendResumeNotification(static_cast<HPOWERNOTIFY>(m_suspendHandle));
+		m_suspendHandle = nullptr;
+	}
+	if (m_winEventHook) {
+		UnhookWinEvent(static_cast<HWINEVENTHOOK>(m_winEventHook));
+		m_winEventHook = nullptr;
+		m_desktopHook = false;
+	}
+	if (m_wtsRegistered && m_hwnd) {
+		WTSUnRegisterSessionNotification(static_cast<HWND>(m_hwnd));
+		m_wtsRegistered = false;
+	}
+#endif
+}
+
+void SysEvents::tryRegisterSessionNotifications() {
+#ifdef _WIN32
+	// Fails early in the logon sequence until Terminal Services is up; the heartbeat retries.
+	if (!m_wtsRegistered && m_hwnd
+	    && WTSRegisterSessionNotification(static_cast<HWND>(m_hwnd), NOTIFY_FOR_THIS_SESSION)) {
+		m_wtsRegistered = true;
+	}
+	if (m_wtsRegistered && m_desktopHook) m_lockFallback.stop();
+#endif
+}
+
+void SysEvents::recheckLock() {
+	bool locked = false;
+#ifdef _WIN32
+	// The one source of truth, identical to the old poll and to the direct checks at the privacy gates.
+	locked = isWindowsSessionLocked();
+#endif
+	// A lock hint counts at once and for a few seconds while the desktop switch lands (fail closed).
+	// An unlock is only ever believed from the direct check above.
+	if (!locked && m_lockHintUntilMs > 0) {
+		if (monoMs() < m_lockHintUntilMs) locked = true;
+		else m_lockHintUntilMs = 0;
+	}
+	setPresenceInputs(locked, m_displayOn);
+}
+
+void SysEvents::settleLockRechecks() {
+	recheckLock();
+	m_settleStep = 0;
+	m_settle.start(250);
+}
+
+void SysEvents::setPresenceInputs(bool locked, bool displayOn) {
+	const bool wasPresent = userPresent();
+	const bool lockChanged = (locked != m_locked);
+	const bool displayChanged = (displayOn != m_displayOn);
+	m_locked = locked;
+	m_displayOn = displayOn;
+	if (lockChanged) emit sessionLockedChanged(m_locked);
+	if (displayChanged) emit displayOnChanged(m_displayOn);
+	if (wasPresent != userPresent()) emit userPresentChanged(userPresent());
+}
+
+void SysEvents::onNativeMessage(quint32 msg, quint64 wParam) {
+#ifdef _WIN32
+	if (msg == WM_WTSSESSION_CHANGE) {
+		if (wParam == WTS_SESSION_LOCK) m_lockHintUntilMs = monoMs() + 3000;
+		else m_lockHintUntilMs = 0;
+		settleLockRechecks();
+	} else if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wParam == SPI_SETWORKAREA)) {
+		if (!m_workAreaDebounce.isActive()) m_workAreaDebounce.start();
+	}
+#else
+	Q_UNUSED(msg);
+	Q_UNUSED(wParam);
+#endif
+}
+
+void SysEvents::onDesktopSwitch() {
+	settleLockRechecks();
+}
+
+void SysEvents::onPowerSetting(int which, quint32 value) {
+	if (which == 0) {
+		// 0 = off, 1 = on, 2 = dimmed (still visible)
+		setPresenceInputs(m_locked, value != 0);
+		settleLockRechecks();
+	} else {
+		emit powerStatusChanged();
+	}
+}
+
+void SysEvents::onResume() {
+	settleLockRechecks();
+	emit powerStatusChanged();
+	if (!m_workAreaDebounce.isActive()) m_workAreaDebounce.start();
+}
+
+// ============================================================================
+// Process-wide setup, JS garbage collection & Linux path mapping helpers
+// ============================================================================
+void configureProcessEnvironment() {
+	// The QML tree is mirrored into a private per-PID directory and Qt keys its QML disk cache on the
+	// source *path*. Every start therefore recompiled everything anyway and then wrote a fresh set of
+	// .qmlc files that no later start could ever reuse: wasted start-up I/O and an on-disk leak.
+	if (!qEnvironmentVariableIsSet("QML_DISABLE_DISK_CACHE") && !qEnvironmentVariableIsSet("QML_DISK_CACHE_PATH")) {
+		qputenv("QML_DISABLE_DISK_CACHE", "1");
+	}
+#ifdef _WIN32
+	// Qt backs every QML Timer that is due within 2 s with a *precise* timer, which on Windows is a
+	// multimedia timer (timeSetEvent(..., 1 ms)). TopBar.qml's clock ticks every second, so one is armed
+	// at all times and the shell held the whole system at 1 ms timer resolution for as long as it ran.
+	// Nothing here needs sub-16 ms timers (animations are driven by vsync on the render threads), so tell
+	// Windows 11 to ignore this process's timer-resolution requests. Fails harmlessly on Windows 10.
+	// OBUNTU_QS_TIMER_RESOLUTION=keep restores the old behaviour.
+	if (qEnvironmentVariable("OBUNTU_QS_TIMER_RESOLUTION").compare(QStringLiteral("keep"), Qt::CaseInsensitive) != 0) {
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+		PROCESS_POWER_THROTTLING_STATE throttle{};
+		throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+		throttle.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+		throttle.StateMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+		SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttle, sizeof(throttle));
+	}
+#endif
+}
+
+void setDesktopShellMode(bool isDesktopShell) {
+	g_desktopShellMode = isDesktopShell;
+}
+
+namespace {
+
+// Removes the per-PID .qmlc files earlier versions left behind (see configureProcessEnvironment()).
+// Only plain files named like Qt's cache entries (40 hex digits) inside our own cache directory.
+void pruneStaleQmlDiskCache() {
+	if (qEnvironmentVariable("QML_DISABLE_DISK_CACHE") != QStringLiteral("1")) return;
+	const QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+	if (base.isEmpty()) return;
+	const QString dir = base + QStringLiteral("/qmlcache");
+	std::thread([dir]() {
+#ifdef _WIN32
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+		const DWORD attr = GetFileAttributesW(QDir::toNativeSeparators(dir).toStdWString().c_str());
+		if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)
+		    || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+			return;
+		}
+#endif
+		static const QRegularExpression kCacheName(QStringLiteral("^[0-9a-f]{40}\\.(qmlc|jsc|mjsc)$"));
+		QDirIterator it(dir, QDir::Files | QDir::NoSymLinks);
+		while (it.hasNext()) {
+			const QString path = it.next();
+			if (kCacheName.match(it.fileName()).hasMatch()) QFile::remove(path);
+		}
+	}).detach();
+}
+
+} // namespace
+
 void setActiveQmlEngine(QQmlEngine* engine) {
 	g_activeEngine = engine;
-	if (engine && !g_periodicTrimTimer) {
-		g_periodicTrimTimer = new QTimer(engine);
-		QObject::connect(g_periodicTrimTimer, &QTimer::timeout, engine, []() {
-			performMemoryTrim();
+	if (!engine) return;
+	// No periodic GC timer: the JS heap is collected after activity instead (a panel/popup closing, the
+	// window list changing, start-up settling, the user walking away). QV4 still collects on its own
+	// whenever allocation calls for it, so an idle shell is simply left alone.
+	QTimer::singleShot(20000, engine, []() { pruneStaleQmlDiskCache(); });
+	QTimer::singleShot(0, engine, []() {
+		QObject::connect(SysEvents::instance(), &SysEvents::userPresentChanged, g_activeEngine, [](bool present) {
+			if (!present) scheduleIdleTrim();
 		});
-		// Gentle periodic JS garbage collection (never evicts live working set pages!)
-		g_periodicTrimTimer->start(120000);
-	}
+	});
 }
 
 void performMemoryTrim() {
@@ -2700,6 +3853,7 @@ void scheduleIdleTrim() {
 	if (!g_trimTimer) {
 		g_trimTimer = new QTimer(g_activeEngine);
 		g_trimTimer->setSingleShot(true);
+		g_trimTimer->setTimerType(Qt::VeryCoarseTimer);
 		QObject::connect(g_trimTimer, &QTimer::timeout, g_activeEngine, []() { performMemoryTrim(); });
 	}
 	g_trimTimer->start(15000);
@@ -2890,8 +4044,8 @@ void QsRegion::connectChangeSignals(QObject* receiver, const char* slot) const {
 // QsScreen
 // ============================================================================
 QsScreen::QsScreen(QScreen* s, QObject* parent) : QObject(parent), m_screen(s) {
-	if (m_screen) {
-		connect(m_screen, &QScreen::geometryChanged, this, &QsScreen::geometryChanged);
+	if (s) {
+		connect(s, &QScreen::geometryChanged, this, &QsScreen::geometryChanged);
 	}
 }
 
@@ -2920,9 +4074,10 @@ void Variants::setModel(const QVariant& m) {
 }
 
 void Variants::setDelegate(QQmlComponent* d) {
+	const bool changed = (m_delegate != d);
 	m_delegate = d;
 	emit delegateChanged();
-	if (m_complete) rebuild();
+	if (m_complete) rebuild(changed);
 }
 
 void Variants::componentComplete() {
@@ -2930,42 +4085,102 @@ void Variants::componentComplete() {
 	rebuild();
 }
 
-void Variants::rebuild() {
-	for (auto* o : m_owned) {
-		if (auto* w = qobject_cast<QWindow*>(o)) w->close();
-		o->deleteLater();
-	}
-	m_owned.clear();
-	m_instances.clear();
-	if (!m_delegate) {
-		emit instancesChanged();
-		return;
-	}
+namespace {
+bool sameModelValue(const QVariant& a, const QVariant& b) {
+	QObject* oa = a.value<QObject*>();
+	QObject* ob = b.value<QObject*>();
+	if (oa || ob) return oa == ob;
+	return a == b;
+}
+} // namespace
+
+// Like upstream Quickshell: an instance lives exactly as long as its model value. When the model
+// changes (a monitor sleeps, wakes or is plugged in), instances whose value is still present are KEPT;
+// only vanished values lose theirs and only new values get one. Rebuilding everything on every screen
+// change re-created each TopBar / Dock / overlay and leaked one QQmlContext per instance each time.
+void Variants::rebuild(bool discardAll) {
 	QVariantList items;
-	if (m_model.canConvert<QVariantList>()) {
-		items = m_model.toList();
-	} else if (m_model.canConvert<int>()) {
-		int n = m_model.toInt();
-		for (int i = 0; i < n; ++i) items.append(i);
+	if (m_delegate) {
+		if (m_model.canConvert<QVariantList>()) {
+			items = m_model.toList();
+		} else if (m_model.canConvert<int>()) {
+			const int n = m_model.toInt();
+			for (int i = 0; i < n; ++i) items.append(i);
+		}
 	}
+
+	QList<QObject*> oldOwned = m_owned;
+	QVariantList oldKeys = m_keys;
+	QList<QQmlContext*> oldCtxs = m_ctxs;
+	QList<bool> reused(oldOwned.size(), false);
+	QList<QObject*> newOwned;
+	QVariantList newKeys;
+	QList<QQmlContext*> newCtxs;
+	QVariantList newInstances;
+	bool changed = (items.size() != oldOwned.size());
+
 	auto* baseCtx = qmlContext(this);
+	auto* eng = qmlEngine(this);
 	for (int i = 0; i < items.size(); ++i) {
-		auto* ctx = new QQmlContext(baseCtx ? baseCtx : qmlEngine(this)->rootContext(), this);
-		ctx->setContextProperty(QStringLiteral("modelData"), items[i]);
-		ctx->setContextProperty(QStringLiteral("index"), i);
-		QVariantMap props;
-		props.insert(QStringLiteral("modelData"), items[i]);
-		QObject* obj = m_delegate->createWithInitialProperties(props, ctx);
-		if (!obj) {
-			obj = m_delegate->create(ctx);
+		int found = -1;
+		if (!discardAll) {
+			for (int j = 0; j < oldOwned.size(); ++j) {
+				if (!reused[j] && oldOwned[j] && sameModelValue(oldKeys.value(j), items[i])) {
+					found = j;
+					break;
+				}
+			}
 		}
-		if (obj) {
+		QObject* obj = nullptr;
+		QQmlContext* ctx = nullptr;
+		if (found >= 0) {
+			reused[found] = true;
+			obj = oldOwned[found];
+			ctx = oldCtxs.value(found);
+			if (found != i) {
+				changed = true;
+				// Touch the context only when the position really moved (it re-evaluates every binding in it).
+				if (ctx) ctx->setContextProperty(QStringLiteral("index"), i);
+			}
+		} else if (baseCtx || eng) {
+			changed = true;
+			ctx = new QQmlContext(baseCtx ? baseCtx : eng->rootContext(), this);
+			ctx->setContextProperty(QStringLiteral("modelData"), items[i]);
+			ctx->setContextProperty(QStringLiteral("index"), i);
+			QVariantMap props;
+			props.insert(QStringLiteral("modelData"), items[i]);
+			obj = m_delegate->createWithInitialProperties(props, ctx);
+			if (!obj) obj = m_delegate->create(ctx);
+			if (!obj) {
+				ctx->deleteLater();
+				continue;
+			}
 			obj->setParent(this);
-			m_owned.append(obj);
-			m_instances.append(QVariant::fromValue(obj));
+		} else {
+			continue;
 		}
+		newOwned.append(obj);
+		newKeys.append(items[i]);
+		newCtxs.append(ctx);
+		newInstances.append(QVariant::fromValue(obj));
 	}
-	emit instancesChanged();
+
+	m_owned = newOwned;
+	m_keys = newKeys;
+	m_ctxs = newCtxs;
+	m_instances = newInstances;
+
+	for (int j = 0; j < oldOwned.size(); ++j) {
+		if (reused[j]) continue;
+		changed = true;
+		if (QObject* o = oldOwned[j]) {
+			if (auto* w = qobject_cast<QWindow*>(o)) w->close();
+			o->deleteLater();
+		}
+		// Queued after the instance's own deletion, so the context outlives every object created in it.
+		if (QQmlContext* c = oldCtxs.value(j)) c->deleteLater();
+	}
+	if (changed) emit instancesChanged();
 }
 
 // ============================================================================
@@ -3147,7 +4362,6 @@ struct ExclusiveBarEntry {
 };
 
 QList<ExclusiveBarEntry> g_exclusiveBars;
-QTimer* g_workAreaWatchdog = nullptr;
 
 struct ClampCtx {
 	HMONITOR targetMon;
@@ -3213,11 +4427,12 @@ BOOL CALLBACK clampOverlappingWindowProc(HWND w, LPARAM lp) {
 	return TRUE;
 }
 
-void applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
-	if (!hMon) return;
+// Returns true when the OS work area had drifted and was put back.
+bool applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
+	if (!hMon) return false;
 	MONITORINFO mi{};
 	mi.cbSize = sizeof(mi);
-	if (!GetMonitorInfoW(hMon, &mi)) return;
+	if (!GetMonitorInfoW(hMon, &mi)) return false;
 
 	int topRes = 0;
 	int botRes = 0;
@@ -3241,29 +4456,79 @@ void applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
 		ClampCtx ctx{ hMon, mi.rcMonitor, desired, GetCurrentProcessId() };
 		EnumWindows(clampOverlappingWindowProc, reinterpret_cast<LPARAM>(&ctx));
 	}
+	return diff;
 }
 
-void ensureWorkAreaWatchdogRunning() {
-	if (!g_activeEngine) return;
-	if (!g_workAreaWatchdog) {
-		g_workAreaWatchdog = new QTimer(g_activeEngine);
-		QObject::connect(g_workAreaWatchdog, &QTimer::timeout, g_activeEngine, []() {
-			// Lightweight check: only runs EnumWindows clamp if SPI_SETWORKAREA actually drifted
-			if (g_exclusiveBars.isEmpty()) return;
-			QSet<HMONITOR> mons;
-			for (const auto& e : g_exclusiveBars) {
-				if (e.monitor) mons.insert(e.monitor);
-			}
-			for (HMONITOR hMon : mons) {
-				applyOsWorkAreaForMonitor(hMon, false);
-			}
-		});
+// The work area used to be re-checked every 15 s for ever. Now it is checked when something that can
+// move it happens: WM_SETTINGCHANGE(SPI_SETWORKAREA) / WM_DISPLAYCHANGE / resume (SysEvents), a monitor
+// being added, removed or resized (Qt), and every WM state change (pollWm). A slow heartbeat check
+// (every 2 minutes, only while someone is at the desk) stays as the net for a program that changes the
+// work area without broadcasting.
+qint64 g_workAreaFixWindowMs = 0;
+int g_workAreaFixCount = 0;
+qint64 g_workAreaHoldUntilMs = 0;
+bool g_workAreaCheckOwed = false;
+int g_workAreaBeat = 0;
+
+void recheckWorkAreas() {
+	if (g_exclusiveBars.isEmpty()) return;
+	const qint64 now = monoMs();
+	if (now < g_workAreaHoldUntilMs) {
+		// Something keeps undoing our work area. Do not fight it in a tight broadcast loop (our own
+		// SPI_SETWORKAREA broadcasts WM_SETTINGCHANGE too): the heartbeat retries at the old 15 s pace.
+		g_workAreaCheckOwed = true;
+		return;
 	}
-	if (!g_exclusiveBars.isEmpty()) {
-		if (!g_workAreaWatchdog->isActive()) g_workAreaWatchdog->start(15000);
-	} else {
-		g_workAreaWatchdog->stop();
+	g_workAreaCheckOwed = false;
+	QSet<HMONITOR> mons;
+	for (const auto& e : g_exclusiveBars) {
+		if (e.monitor) mons.insert(e.monitor);
 	}
+	bool fixed = false;
+	for (HMONITOR hMon : mons) {
+		if (applyOsWorkAreaForMonitor(hMon, false)) fixed = true;
+	}
+	if (fixed) {
+		if (now - g_workAreaFixWindowMs > 10000) {
+			g_workAreaFixWindowMs = now;
+			g_workAreaFixCount = 0;
+		}
+		if (++g_workAreaFixCount > 4) g_workAreaHoldUntilMs = now + 14000;
+	}
+}
+
+void ensureWorkAreaEventsHooked() {
+	static bool hooked = false;
+	if (hooked || !qGuiApp) return;
+	hooked = true;
+	SysEvents* se = SysEvents::instance();
+	QObject::connect(se, &SysEvents::workAreaMaybeChanged, qGuiApp, []() { recheckWorkAreas(); });
+	QObject::connect(se, &SysEvents::userPresentChanged, qGuiApp, [](bool present) {
+		if (present) recheckWorkAreas();
+	});
+	QObject::connect(se, &SysEvents::heartbeat, qGuiApp, []() {
+		if (g_exclusiveBars.isEmpty() || !userPresentNow()) return;
+		if (g_workAreaCheckOwed || (++g_workAreaBeat % 8) == 0) recheckWorkAreas();
+	});
+	QObject::connect(qGuiApp, &QGuiApplication::screenAdded, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
+	QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
+	QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
+}
+
+// Idle spell after which a hidden window gives back its D3D11 device, scene graph and render thread.
+// OBUNTU_QS_WARM_SECS / OBUNTU_QS_POPUP_WARM_SECS override; 0 = keep warm for ever (the old behaviour).
+int warmSeconds(bool popup) {
+	static const int panelSecs = []() {
+		bool ok = false;
+		const int v = qEnvironmentVariableIntValue("OBUNTU_QS_WARM_SECS", &ok);
+		return (ok && v >= 0) ? v : 900;
+	}();
+	static const int popupSecs = []() {
+		bool ok = false;
+		const int v = qEnvironmentVariableIntValue("OBUNTU_QS_POPUP_WARM_SECS", &ok);
+		return (ok && v >= 0) ? v : 60;
+	}();
+	return popup ? popupSecs : panelSecs;
 }
 
 } // namespace
@@ -3425,7 +4690,7 @@ void ScreencopyView::onWindowVisibleChanged() {
 			emit hasContentChanged();
 		}
 	} else {
-		QTimer::singleShot(16, this, &ScreencopyView::captureFrame);
+		QTimer::singleShot(20, this, &ScreencopyView::captureFrame);
 		updateCaptureTimer();
 	}
 }
@@ -3437,7 +4702,7 @@ void ScreencopyView::itemChange(ItemChange change, const ItemChangeData& value) 
 		if (value.window) {
 			m_winVisConn = connect(value.window, &QWindow::visibleChanged, this, &ScreencopyView::onWindowVisibleChanged);
 			if (isCaptureEligible()) {
-				QTimer::singleShot(16, this, &ScreencopyView::captureFrame);
+				QTimer::singleShot(20, this, &ScreencopyView::captureFrame);
 				updateCaptureTimer();
 			}
 		} else {
@@ -3738,6 +5003,8 @@ void PanelWindow::setLayerNamespace(const QString& ns) {
 		                       || ns == QStringLiteral("obuntu-dock-menu")
 		                       || ns == QStringLiteral("obuntu-notify")
 		                       || ns == QStringLiteral("obuntu-bar"));
+		m_keepWarm = keepWarm;
+		m_cooled = false;
 		setPersistentSceneGraph(keepWarm);
 		setPersistentGraphics(keepWarm);
 		if (isVisible()) applyWin32PanelFlags(false);
@@ -3821,6 +5088,13 @@ bool PanelWindow::event(QEvent* ev) {
 }
 
 void PanelWindow::showEvent(QShowEvent* ev) {
+	if (m_coolTimer) m_coolTimer->stop();
+	if (m_cooled) {
+		// Used again: go back to keeping everything warm between opens.
+		m_cooled = false;
+		setPersistentSceneGraph(m_keepWarm);
+		setPersistentGraphics(m_keepWarm);
+	}
 	QQuickWindow::showEvent(ev);
 	syncGeometry();
 	if (m_focusable) {
@@ -3832,6 +5106,27 @@ void PanelWindow::hideEvent(QHideEvent* ev) {
 	unregisterAppBar();
 	QQuickWindow::hideEvent(ev);
 	scheduleIdleTrim();
+#ifdef _WIN32
+	// A warm panel keeps a D3D11 device, its scene graph and a render thread while hidden so the next
+	// open is instant. If it then sits unused for a long spell, give all of that back; the first open
+	// afterwards rebuilds it (once), and it is warm again from then on.
+	const int secs = warmSeconds(false);
+	if (m_keepWarm && !m_cooled && secs > 0) {
+		if (!m_coolTimer) {
+			m_coolTimer = new QTimer(this);
+			m_coolTimer->setSingleShot(true);
+			m_coolTimer->setTimerType(Qt::VeryCoarseTimer);
+			connect(m_coolTimer, &QTimer::timeout, this, [this]() {
+				if (isVisible() || m_cooled) return;
+				m_cooled = true;
+				setPersistentSceneGraph(false);
+				setPersistentGraphics(false);
+				releaseResources();
+			});
+		}
+		m_coolTimer->start(secs * 1000);
+	}
+#endif
 }
 
 void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
@@ -3936,7 +5231,7 @@ void PanelWindow::registerAppBarIfNeeded(const QRect& r) {
 		g_exclusiveBars.append(ExclusiveBarEntry{ this, hMon, isBottom, reservePx });
 	}
 	applyOsWorkAreaForMonitor(hMon, true);
-	ensureWorkAreaWatchdogRunning();
+	ensureWorkAreaEventsHooked();
 #else
 	Q_UNUSED(r);
 #endif
@@ -3964,7 +5259,6 @@ void PanelWindow::unregisterAppBar() {
 	if (affectedMon) {
 		applyOsWorkAreaForMonitor(affectedMon, false);
 	}
-	ensureWorkAreaWatchdogRunning();
 #endif
 }
 
@@ -4238,6 +5532,12 @@ bool PopupWindow::event(QEvent* ev) {
 }
 
 void PopupWindow::showEvent(QShowEvent* ev) {
+	if (m_coolTimer) m_coolTimer->stop();
+	if (m_cooled) {
+		m_cooled = false;
+		setPersistentSceneGraph(true);
+		setPersistentGraphics(true);
+	}
 	QQuickWindow::showEvent(ev);
 	syncGrabRegistration();
 	reposition(m_grabFocus);
@@ -4250,6 +5550,27 @@ void PopupWindow::hideEvent(QHideEvent* ev) {
 	syncGrabRegistration();
 	QQuickWindow::hideEvent(ev);
 	scheduleIdleTrim();
+#ifdef _WIN32
+	// Every tooltip (BarTip), dock menu and preview is its own PopupWindow, and each one that was ever
+	// shown kept a D3D11 device + render thread for the rest of the session. Stay warm for a minute
+	// (moving along the bar from tip to tip must not thrash), then give the resources back.
+	const int secs = warmSeconds(true);
+	if (!m_cooled && secs > 0) {
+		if (!m_coolTimer) {
+			m_coolTimer = new QTimer(this);
+			m_coolTimer->setSingleShot(true);
+			m_coolTimer->setTimerType(Qt::VeryCoarseTimer);
+			connect(m_coolTimer, &QTimer::timeout, this, [this]() {
+				if (isVisible() || m_cooled) return;
+				m_cooled = true;
+				setPersistentSceneGraph(false);
+				setPersistentGraphics(false);
+				releaseResources();
+			});
+		}
+		m_coolTimer->start(secs * 1000);
+	}
+#endif
 }
 
 // ============================================================================
@@ -4283,13 +5604,18 @@ void QsProcess::setRunning(bool r) {
 	if (!m_complete && r && m_command.isEmpty()) {
 		return;
 	}
-	if (r) startProc();
-	else stopProc();
+	if (r) {
+		startProc();
+	} else {
+		// An explicit stop may have swallowed a pending delivery: never treat the next output as "already seen".
+		m_hasLastOut = false;
+		stopProc();
+	}
 }
 
 void QsProcess::componentComplete() {
 	m_complete = true;
-	if (m_running && !m_proc && !m_builtinTimer && !m_command.isEmpty()) {
+	if (m_running && !m_proc && !m_builtinTimer && !m_sysConn && !m_command.isEmpty()) {
 		startProc();
 	}
 }
@@ -4334,7 +5660,7 @@ void QsProcess::finishBuiltinImmediate(const QByteArray& stdoutBytes, int exitCo
 	});
 }
 
-void QsProcess::emitBarstatSample() {
+void QsProcess::emitBarstatSample(bool baselineOnly) {
 #ifdef _WIN32
 	int cpuPct = 0;
 	FILETIME ftIdle{}, ftKernel{}, ftUser{};
@@ -4355,6 +5681,7 @@ void QsProcess::emitBarstatSample() {
 		m_prevUser = user;
 		m_hasCpuBaseline = true;
 	}
+	if (baselineOnly) return;
 	int memPct = 0;
 	MEMORYSTATUSEX ms{};
 	ms.dwLength = sizeof(ms);
@@ -4363,8 +5690,215 @@ void QsProcess::emitBarstatSample() {
 	}
 	const QByteArray line = QStringLiteral("{\"cpu\":%1,\"mem\":%2,\"gpus\":[]}\n")
 		.arg(cpuPct).arg(memPct).toUtf8();
+	// TopBar.qml does `bar.live = JSON.parse(line)`: an identical line would only re-run every binding
+	// on bar.live (and repaint) for the same numbers.
+	if (line == m_lastBarstatLine) return;
+	m_lastBarstatLine = line;
 	emitStdoutBytes(line, false);
+#else
+	Q_UNUSED(baselineOnly);
 #endif
+}
+
+void QsProcess::onUserPresentChanged(bool present) {
+	if (!m_builtinTimer) return;
+	if (!present) {
+		// Display off or session locked: nobody can see the CPU/RAM chips. Stop sampling altogether.
+		m_builtinTimer->stop();
+		return;
+	}
+	// Back: take a fresh baseline (a CPU % averaged over the whole absence would be meaningless),
+	// show real numbers 350 ms later, then carry on at the normal cadence.
+	m_hasCpuBaseline = false;
+	emitBarstatSample(true);
+	m_builtinTimer->start();
+	QTimer::singleShot(350, this, [this]() {
+		if (m_running && m_builtinTimer && m_builtinTimer->isActive()) emitBarstatSample();
+	});
+}
+
+void QsProcess::finishBuiltinDeduped(const QByteArray& stdoutBytes) {
+	if (!m_hasLastOut || stdoutBytes != m_lastOut) {
+		m_hasLastOut = true;
+		m_lastOut = stdoutBytes;
+		finishBuiltinImmediate(stdoutBytes);
+		return;
+	}
+	// Byte-identical to the previous run of this Process: its QML handler is a plain assignment, so
+	// delivering it again would only re-evaluate bindings for the same value. The run itself still
+	// completes exactly as before (started -> running=false -> exited(0)).
+	if (auto* sc = qobject_cast<StdioCollector*>(m_stdout)) sc->restoreSilently(QString::fromUtf8(stdoutBytes));
+	emit started();
+	QTimer::singleShot(0, this, [this]() {
+		if (!m_running) return;
+		m_running = false;
+		emit runningChanged();
+		emit exited(0, 0);
+	});
+}
+
+namespace {
+// Builtins that QML re-runs on a timer for as long as the shell lives. Classified once per command.
+enum HotBuiltin {
+	HotNone = 0,
+	HotBarstat,        // TopBar liveProc: CPU / RAM stream
+	HotLockWatch,      // FocusGuard lockWatch
+	HotAiUsageBar,     // TopBar aiLimitsProc, every 15 s
+	HotNotifyDnd,      // NotifyCenter dndProc, every 20 s
+	HotStatusFull,     // TopBar statusProc, every 5 s
+	HotStatusBattery,  // TopBar batMonitorProc, every 15 s while the bar is hidden
+};
+} // namespace
+
+// Same tests, in the same order, as the generic chain in tryStartBuiltinWindowsProc() used to apply.
+int QsProcess::classifyHotBuiltin() const {
+	if (m_command.isEmpty()) return HotNone;
+	const QString first = m_command.first();
+	const bool isShell = (first == QStringLiteral("bash") || first == QStringLiteral("sh"));
+	// QuickPanel.runTask wrapper and in-process `qs ipc call`: leave to the generic chain.
+	if (isShell && m_command.size() >= 5 && m_command[1] == QStringLiteral("-c")
+	    && m_command[2] == QStringLiteral("\"$@\" 2>&1") && m_command[3] == QStringLiteral("_")) {
+		return HotNone;
+	}
+	if (first == QStringLiteral("qs") || first == QStringLiteral("quickshell")) return HotNone;
+	const QString joined = m_command.join(QLatin1Char(' '));
+	if (joined.contains(QStringLiteral("barstat.py"))) return HotBarstat;
+	if (first == QStringLiteral("obuntu-lockwatch")) return HotLockWatch;
+	if (first == QStringLiteral("obuntu-ai-usage") && m_command.contains(QStringLiteral("bar"))) return HotAiUsageBar;
+	if (first == QStringLiteral("obuntu-notify-ctl") && m_command.size() >= 2) {
+		if (m_command[1] == QStringLiteral("dnd") && m_command.value(2) == QStringLiteral("status")) return HotNotifyDnd;
+		if (m_command[1] == QStringLiteral("history")) return HotNone;
+	}
+	if (isShell && joined.contains(QStringLiteral("/sys/class/power_supply/BAT"))) {
+		return joined.contains(QStringLiteral("wpctl get-volume")) ? HotStatusFull : HotStatusBattery;
+	}
+	return HotNone;
+}
+
+bool QsProcess::tryStartHotBuiltin() {
+#ifdef _WIN32
+	switch (m_hotKind) {
+	// Native in-process TopBar live CPU/RAM streamer (barstat.py)
+	case HotBarstat: {
+		int sec = 3;
+		if (m_command.size() >= 3) {
+			bool ok = false;
+			const int parsed = m_command.last().toInt(&ok);
+			if (ok && parsed >= 1 && parsed <= 60) sec = parsed;
+		}
+		m_hasCpuBaseline = false;
+		m_lastBarstatLine.clear();
+		m_builtinTimer = new QTimer(this);
+		// Whole-second aligned: shares its wakeup with the bar's clock tick instead of adding another.
+		m_builtinTimer->setTimerType(Qt::VeryCoarseTimer);
+		m_builtinTimer->setInterval(sec * 1000);
+		connect(m_builtinTimer, &QTimer::timeout, this, [this]() { emitBarstatSample(); });
+		SysEvents* se = SysEvents::instance();
+		m_sysConn = connect(se, &SysEvents::userPresentChanged, this, &QsProcess::onUserPresentChanged);
+		emit started();
+		emitBarstatSample();
+		if (se->userPresent()) {
+			m_builtinTimer->start();
+			QTimer::singleShot(350, this, [this]() {
+				if (m_running && m_builtinTimer) emitBarstatSample();
+			});
+		}
+		return true;
+	}
+
+	// Native in-process FocusGuard lock-screen watcher (`obuntu-lockwatch`). Event-driven: SysEvents hears
+	// about session lock/unlock and desktop switches and answers with the same isWindowsSessionLocked()
+	// check the old 6 s poll used (see SysEvents::recheckLock()).
+	case HotLockWatch: {
+		SysEvents* se = SysEvents::instance();
+		// FocusGuard assumes "unlocked" until told otherwise; if the shell (re)starts while the session
+		// is locked, say so straight away instead of waiting for the next transition.
+		m_prevLocked = false;
+		m_sysConn = connect(se, &SysEvents::sessionLockedChanged, this, [this](bool locked) {
+			if (!m_running || locked == m_prevLocked) return;
+			m_prevLocked = locked;
+			emitStdoutBytes(locked ? QByteArray("locked\n") : QByteArray("unlocked\n"), false);
+		});
+		emit started();
+		QTimer::singleShot(0, this, [this]() {
+			if (!m_running || !m_sysConn) return;
+			const bool locked = SysEvents::instance()->sessionLocked();
+			if (locked == m_prevLocked) return;
+			m_prevLocked = locked;
+			emitStdoutBytes(locked ? QByteArray("locked\n") : QByteArray("unlocked\n"), false);
+		});
+		return true;
+	}
+
+	// Native in-process AI usage bar poll (`obuntu-ai-usage bar --json`);
+	// `obuntu-ai-usage --json --fresh` from AiHubOverlay still passes through to `obuntu-win.exe`.
+	case HotAiUsageBar: {
+		QByteArray out("{\"show\":false}\n");
+		const QByteArray raw = FileCache::get().read(obuntuRootDir() + QStringLiteral("\\ai\\usage-bar.json")).trimmed();
+		if (!raw.isEmpty()) out = raw + "\n";
+		finishBuiltinDeduped(out);
+		return true;
+	}
+
+	// Native in-process NotifyCenter Do-not-disturb poll (`obuntu-notify-ctl dnd status`)
+	case HotNotifyDnd: {
+		// notify.json also carries the whole notification history: parse it once per change, not per tick.
+		static qint64 s_mtime = -2;
+		static qint64 s_size = -2;
+		static bool s_dnd = false;
+		const CachedFile& cf = FileCache::get().entry(obuntuRootDir() + QStringLiteral("\\state\\notify.json"), true);
+		if (cf.mtimeMs != s_mtime || cf.size != s_size) {
+			s_mtime = cf.mtimeMs;
+			s_size = cf.size;
+			s_dnd = cf.exists && QJsonDocument::fromJson(cf.data).object().value(QStringLiteral("dnd")).toBool(false);
+		}
+		finishBuiltinDeduped(s_dnd ? QByteArray("on\n") : QByteArray("off\n"));
+		return true;
+	}
+
+	// Native in-process TopBar status poll (vol|net|bat|dic|ail|awk_lbl|ts|vpn|bat_st) & battery monitor.
+	// Always delivered, even when identical: TopBar.updateBattery() -> BatteryHelper.nextWarning() is
+	// stateful across ticks, so skipping a tick could swallow a low-battery warning.
+	// The battery is read live on every tick (one syscall); everything else comes from caches that the
+	// OS invalidates (AudioWatch, NetWatch, FileCache), so an unchanged tick does no I/O at all.
+	case HotStatusFull:
+	case HotStatusBattery: {
+		const bool fullStatus = (m_hotKind == HotStatusFull);
+		emit started();
+		QTimer::singleShot(0, this, [this, fullStatus]() {
+			if (!m_running) return;
+			QString bat, batSt;
+			queryWindowsBattery(bat, batSt);
+			QByteArray out;
+			if (fullStatus) {
+				const QString vol = queryWindowsVolumeText();
+				QString net, ts;
+				bool vpnUp = false;
+				queryWindowsNetwork(net, ts, vpnUp);
+				const QString ail = FileCache::get().exists(obuntuRootDir() + QStringLiteral("\\ai\\active.json"))
+					? QStringLiteral("1") : QStringLiteral("0");
+				QByteArray awake = FileCache::get().read(obuntuRootDir() + QStringLiteral("\\state\\awake.active"));
+				const qsizetype nl = awake.indexOf('\n');
+				if (nl >= 0) awake.truncate(nl);
+				const QString awkLbl = QString::fromUtf8(awake).trimmed();
+				out = QStringLiteral("%1|%2|%3|0|%4|%5|%6|%7|%8\n")
+					.arg(vol, net, bat, ail, awkLbl, ts, vpnUp ? QStringLiteral("1") : QStringLiteral("0"), batSt)
+					.toUtf8();
+			} else {
+				out = QStringLiteral("%1|%2\n").arg(bat, batSt).toUtf8();
+			}
+			emitStdoutBytes(out, true);
+			m_running = false;
+			emit runningChanged();
+			emit exited(0, 0);
+		});
+		return true;
+	}
+	default:
+		break;
+	}
+#endif
+	return false;
 }
 
 bool QsProcess::tryStartBuiltinWindowsProc() {
@@ -4379,6 +5913,10 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 	    && effCmd[3] == QStringLiteral("_")) {
 		effCmd = effCmd.mid(4);
 	}
+	// Hot path first: the commands QML re-runs every few seconds skip the long chain below entirely.
+	if (m_hotKind < 0) m_hotKind = classifyHotBuiltin();
+	if (m_hotKind != HotNone) return tryStartHotBuiltin();
+
 	const QString first = effCmd.first();
 	const QString joined = effCmd.join(QLatin1Char(' '));
 
@@ -4388,105 +5926,20 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 		return true;
 	}
 
-	// 1. Native in-process TopBar live CPU/RAM streamer (barstat.py)
-	if (joined.contains(QStringLiteral("barstat.py"))) {
-		int sec = 3;
-		if (m_command.size() >= 3) {
-			bool ok = false;
-			int parsed = m_command.last().toInt(&ok);
-			if (ok && parsed >= 1 && parsed <= 60) sec = parsed;
-		}
-		m_hasCpuBaseline = false;
-		m_builtinTimer = new QTimer(this);
-		connect(m_builtinTimer, &QTimer::timeout, this, &QsProcess::emitBarstatSample);
-		m_builtinTimer->start(sec * 1000);
-		emit started();
-		emitBarstatSample();
-		QTimer::singleShot(350, this, [this]() {
-			if (m_running && m_builtinTimer) emitBarstatSample();
-		});
-		return true;
-	}
+	// 1-5. The builtins QML re-runs on a timer (barstat, lockwatch, AI usage bar, DND status, bar status
+	//      poll) are classified once per command and handled in tryStartHotBuiltin() above.
 
-	// 2. Native in-process FocusGuard lock-screen watcher (`obuntu-lockwatch` — eliminates 5s failing subprocess!)
-	if (first == QStringLiteral("obuntu-lockwatch")) {
-		m_prevLocked = isWindowsSessionLocked();
-		m_builtinTimer = new QTimer(this);
-		connect(m_builtinTimer, &QTimer::timeout, this, [this]() {
-			const bool nowLocked = isWindowsSessionLocked();
-			if (nowLocked != m_prevLocked) {
-				m_prevLocked = nowLocked;
-				emitStdoutBytes(nowLocked ? QByteArray("locked\n") : QByteArray("unlocked\n"), false);
-			}
-		});
-		m_builtinTimer->start(6000);
-		emit started();
-		return true;
-	}
-
-	// 3. Native in-process AI usage bar poll (`obuntu-ai-usage bar --json` — eliminates 15s subprocess;
-	//    let `obuntu-ai-usage --json --fresh` from AiHubOverlay pass through to `obuntu-win.exe`!)
-	if (first == QStringLiteral("obuntu-ai-usage") && m_command.contains(QStringLiteral("bar"))) {
-		QByteArray out("{\"show\":false}\n");
-		QFile f(obuntuRootDir() + QStringLiteral("\\ai\\usage-bar.json"));
-		if (f.open(QIODevice::ReadOnly)) {
-			const QByteArray raw = f.readAll().trimmed();
-			if (!raw.isEmpty()) out = raw + "\n";
-		}
-		finishBuiltinImmediate(out);
-		return true;
-	}
-
-	// 4. Native in-process NotifyCenter polls (`obuntu-notify-ctl dnd status` / `history --json` — eliminates 20s subprocess!)
+	// 4. Native in-process NotifyCenter history (`obuntu-notify-ctl history --json`). Only runs while the
+	//    panel is open, right after the user acted on a notification: always read the file itself.
 	if (first == QStringLiteral("obuntu-notify-ctl") && m_command.size() >= 2
-	    && ((m_command[1] == QStringLiteral("dnd") && m_command.value(2) == QStringLiteral("status"))
-	        || m_command[1] == QStringLiteral("history"))) {
+	    && m_command[1] == QStringLiteral("history")) {
 		QFile f(obuntuRootDir() + QStringLiteral("\\state\\notify.json"));
 		QJsonObject doc;
 		if (f.open(QIODevice::ReadOnly)) {
 			doc = QJsonDocument::fromJson(f.readAll()).object();
 		}
-		if (m_command[1] == QStringLiteral("dnd")) {
-			const bool dnd = doc.value(QStringLiteral("dnd")).toBool(false);
-			finishBuiltinImmediate(dnd ? QByteArray("on\n") : QByteArray("off\n"));
-		} else {
-			const QJsonArray items = doc.value(QStringLiteral("items")).toArray();
-			finishBuiltinImmediate(QJsonDocument(items).toJson(QJsonDocument::Compact) + "\n");
-		}
-		return true;
-	}
-
-	// 5. Native in-process TopBar status poll (vol|net|bat|dic|ail|awk_lbl|ts|vpn|bat_st) & battery monitor
-	if ((first == QStringLiteral("bash") || first == QStringLiteral("sh"))
-	    && joined.contains(QStringLiteral("/sys/class/power_supply/BAT"))) {
-		const bool fullStatus = joined.contains(QStringLiteral("wpctl get-volume"));
-		emit started();
-		QTimer::singleShot(0, this, [this, fullStatus]() {
-			if (!m_running) return;
-			QString bat, batSt;
-			queryWindowsBattery(bat, batSt);
-			QByteArray out;
-			if (fullStatus) {
-				const QString vol = queryWindowsVolumeText();
-				QString net, ts;
-				bool vpnUp = false;
-				queryWindowsNetwork(net, ts, vpnUp);
-				const QString aiActivePath = obuntuRootDir() + QStringLiteral("\\ai\\active.json");
-				const QString ail = QFileInfo::exists(aiActivePath) ? QStringLiteral("1") : QStringLiteral("0");
-				QString awkLbl;
-				QFile af(obuntuRootDir() + QStringLiteral("\\state\\awake.active"));
-				if (af.open(QIODevice::ReadOnly)) awkLbl = QString::fromUtf8(af.readLine()).trimmed();
-				out = QStringLiteral("%1|%2|%3|0|%4|%5|%6|%7|%8\n")
-					.arg(vol, net, bat, ail, awkLbl, ts, vpnUp ? QStringLiteral("1") : QStringLiteral("0"), batSt)
-					.toUtf8();
-			} else {
-				out = QStringLiteral("%1|%2\n").arg(bat, batSt).toUtf8();
-			}
-			emitStdoutBytes(out, true);
-			m_running = false;
-			emit runningChanged();
-			emit exited(0, 0);
-		});
+		const QJsonArray items = doc.value(QStringLiteral("items")).toArray();
+		finishBuiltinImmediate(QJsonDocument(items).toJson(QJsonDocument::Compact) + "\n");
 		return true;
 	}
 
@@ -5292,6 +6745,10 @@ void QsProcess::startProc() {
 }
 
 void QsProcess::stopProc() {
+	if (m_sysConn) {
+		QObject::disconnect(m_sysConn);
+		m_sysConn = QMetaObject::Connection();
+	}
 	if (m_builtinTimer) {
 		m_builtinTimer->stop();
 		m_builtinTimer->deleteLater();
@@ -5307,31 +6764,30 @@ void QsProcess::stopProc() {
 // ============================================================================
 // FileView (Transparent Linux -> Windows paths + parent-dir watch for trigger/HUD creation!)
 // ============================================================================
-FileView::FileView(QObject* parent) : QObject(parent) {
-	connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this]() {
-		const QString rp = resolvedPath();
-		QFileInfo fi(rp);
-		if (fi.exists()) {
-			m_lastMtimeMs = fi.lastModified().toMSecsSinceEpoch();
-			m_lastSize = fi.size();
-		}
-		attachWatch();
-		emit fileChanged();
-	});
-	connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
-		const QString rp = resolvedPath();
-		if (rp.isEmpty()) return;
-		QFileInfo fi(rp);
-		if (!fi.exists()) return;
+FileView::FileView(QObject* parent) : QObject(parent) {}
+
+FileView::~FileView() {
+	if (m_watchId) DirWatch::get().unwatch(m_watchId);
+}
+
+// Something happened to exactly this file (created / written / deleted / renamed).
+// Tell QML only when its content can actually have changed since the last load or notification.
+void FileView::onWatchEvent() {
+	const QString rp = resolvedPath();
+	if (rp.isEmpty()) return;
+	const QFileInfo fi(rp);
+	if (fi.exists()) {
 		const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
 		const qint64 sz = fi.size();
-		if (mtime != m_lastMtimeMs || sz != m_lastSize) {
-			m_lastMtimeMs = mtime;
-			m_lastSize = sz;
-			attachWatch();
-			emit fileChanged();
-		}
-	});
+		if (mtime == m_lastMtimeMs && sz == m_lastSize) return;
+		m_lastMtimeMs = mtime;
+		m_lastSize = sz;
+	} else {
+		if (m_lastMtimeMs == -1 && m_lastSize == -1) return; // was missing, still missing
+		m_lastMtimeMs = -1;
+		m_lastSize = -1;
+	}
+	emit fileChanged();
 }
 
 QString FileView::resolvedPath() const {
@@ -5366,18 +6822,20 @@ void FileView::componentComplete() {
 }
 
 void FileView::attachWatch() {
-	if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
-	if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
-	const QString rp = resolvedPath();
-	if (!m_watch || rp.isEmpty()) return;
-	QFileInfo fi(rp);
-	if (fi.exists()) {
-		m_watcher.addPath(rp);
+	const QString want = m_watch ? watchKey(resolvedPath()) : QString();
+	// Already subscribed to this very file: nothing to do (reload() calls this every time).
+	if (want == m_watchPath && (want.isEmpty() || m_watchId != 0)) return;
+	if (m_watchId) {
+		DirWatch::get().unwatch(m_watchId);
+		m_watchId = 0;
 	}
-	const QString parentDir = fi.absolutePath();
-	if (!parentDir.isEmpty() && QDir(parentDir).exists()) {
-		m_watcher.addPath(parentDir);
-	}
+	m_watchPath = want;
+	if (want.isEmpty()) return;
+	// 0 when the parent directory does not exist yet: retried on the next reload(), as before.
+	m_watchId = DirWatch::get().watchFile(want, this, [this](bool dirGone) {
+		if (dirGone) m_watchId = 0;
+		onWatchEvent();
+	});
 }
 
 void FileView::reload() {
@@ -5404,6 +6862,8 @@ void FileView::reload() {
 	if (rp.isEmpty()) return;
 	QFile f(rp);
 	if (!f.open(QIODevice::ReadOnly)) {
+		// Not there (yet): make sure we are watching for it to appear (no-op when already subscribed).
+		if (m_watch && !m_watchId) attachWatch();
 		emit loadFailed(1);
 		return;
 	}
@@ -5522,15 +6982,34 @@ QuickshellSingleton::QuickshellSingleton(QObject* parent) : QObject(parent) {
 }
 
 void QuickshellSingleton::refreshScreens() {
-	for (auto* s : m_owned) s->deleteLater();
-	m_owned.clear();
-	m_screens.clear();
-	for (auto* raw : QGuiApplication::screens()) {
-		auto* s = new QsScreen(raw, this);
-		m_owned.append(s);
-		m_screens.append(QVariant::fromValue(s));
+	// Keep the wrapper of every screen that is still there: Variants keys its instances on these objects,
+	// so a stable wrapper means the bar and dock on an unaffected monitor are not torn down and rebuilt.
+	const QList<QScreen*> now = QGuiApplication::screens();
+	QList<QsScreen*> owned;
+	QList<QScreen*> ownedRaw;
+	QVariantList vars;
+	for (QScreen* raw : now) {
+		if (!raw) continue;
+		QsScreen* wrapper = nullptr;
+		const int idx = m_ownedRaw.indexOf(raw);
+		if (idx >= 0 && m_owned.value(idx) && m_owned[idx]->raw() == raw) {
+			wrapper = m_owned[idx];
+			m_owned[idx] = nullptr;
+		} else {
+			wrapper = new QsScreen(raw, this);
+		}
+		owned.append(wrapper);
+		ownedRaw.append(raw);
+		vars.append(QVariant::fromValue(wrapper));
 	}
-	emit screensChanged();
+	for (QsScreen* gone : m_owned) {
+		if (gone) gone->deleteLater();
+	}
+	const bool changed = (ownedRaw != m_ownedRaw) || m_screens.isEmpty();
+	m_owned = owned;
+	m_ownedRaw = ownedRaw;
+	m_screens = vars;
+	if (changed) emit screensChanged();
 }
 
 QString QuickshellSingleton::env(const QString& name) const {
@@ -5825,16 +7304,32 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 HyprToplevel::HyprToplevel(const QString& addr, const QString& title, const QString& appId,
                            bool focused, HyprWorkspace* ws, QObject* parent)
 	: QObject(parent), m_addr(addr), m_title(title), m_appId(appId), m_focused(focused), m_ws(ws) {
-	m_ipc.insert(QStringLiteral("address"), QStringLiteral("0x") + addr);
-	m_ipc.insert(QStringLiteral("title"), title);
-	m_ipc.insert(QStringLiteral("class"), appId);
-	m_ipc.insert(QStringLiteral("initialClass"), appId);
-	if (ws) {
+	rebuildIpc();
+}
+
+void HyprToplevel::rebuildIpc() {
+	m_ipc.clear();
+	m_ipc.insert(QStringLiteral("address"), QStringLiteral("0x") + m_addr);
+	m_ipc.insert(QStringLiteral("title"), m_title);
+	m_ipc.insert(QStringLiteral("class"), m_appId);
+	m_ipc.insert(QStringLiteral("initialClass"), m_appId);
+	if (m_ws) {
 		QVariantMap wm;
-		wm.insert(QStringLiteral("id"), ws->id());
-		wm.insert(QStringLiteral("name"), ws->name());
+		wm.insert(QStringLiteral("id"), m_ws->id());
+		wm.insert(QStringLiteral("name"), m_ws->name());
 		m_ipc.insert(QStringLiteral("workspace"), wm);
 	}
+}
+
+bool HyprToplevel::update(const QString& title, const QString& appId, bool focused, HyprWorkspace* ws) {
+	if (title == m_title && appId == m_appId && focused == m_focused && ws == m_ws) return false;
+	m_title = title;
+	m_appId = appId;
+	m_focused = focused;
+	m_ws = ws;
+	rebuildIpc();
+	emit changed();
+	return true;
 }
 
 void HyprToplevel::activate() {
@@ -5903,24 +7398,58 @@ HyprlandSingleton::HyprlandSingleton(QObject* parent)
 	m_monitor->setActiveWorkspace(m_focusedWs);
 	m_monitors->setValues({ QVariant::fromValue(m_monitor) });
 
-	connect(&m_poll, &QTimer::timeout, this, &HyprlandSingleton::pollWm);
-	m_poll.start(1250);
-	QTimer::singleShot(50, this, &HyprlandSingleton::pollWm);
+	// Polling is only the fallback now (older WM without the push event, or the pipe is down).
+	m_poll.setInterval(1250);
+	connect(&m_poll, &QTimer::timeout, this, [this]() { pollWm(PollTimer); });
+	m_coalesce.setSingleShot(true);
+	connect(&m_coalesce, &QTimer::timeout, this, [this]() { pollWm(PollPush); });
+	m_poll.start();
+	QTimer::singleShot(50, this, [this]() {
+		ensurePushEvent();
+		SysEvents* se = SysEvents::instance();
+		connect(se, &SysEvents::heartbeat, this, [this]() {
+			if (!m_pushNotifier) ensurePushEvent();
+			// Push-driven: one safety poll per heartbeat (15 s). It also picks up what the WM does not
+			// signal, such as the titles of background windows. Skipped while nobody is at the desk.
+			if (!m_poll.isActive() && userPresentNow()) pollWm(PollTimer);
+		});
+		connect(se, &SysEvents::userPresentChanged, this, [this](bool present) {
+			updatePollCadence();
+			if (present) pollWm(PollExplicit);
+		});
+		pollWm(PollExplicit);
+	});
 }
 
-static QByteArray sendWmPipeRawSync(const QByteArray& line) {
+// `waitIfBusy`: worker threads only (never stall the GUI thread on a busy pipe).
+static QByteArray sendWmPipeRawSync(const QByteArray& line, bool waitIfBusy = false) {
 #ifdef _WIN32
-	HANDLE h = CreateFileW(L"\\\\.\\pipe\\obuntu-win-wm", GENERIC_READ | GENERIC_WRITE,
-	                       0, nullptr, OPEN_EXISTING, 0, nullptr);
+	HANDLE h = INVALID_HANDLE_VALUE;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		h = CreateFileW(L"\\\\.\\pipe\\obuntu-win-wm", GENERIC_READ | GENERIC_WRITE,
+		                0, nullptr, OPEN_EXISTING, 0, nullptr);
+		if (h != INVALID_HANDLE_VALUE) break;
+		// Both WM pipe workers busy: wait for one instead of reporting "WM down" (a dropped poll used to be
+		// papered over by the next 1.25 s tick; push-driven, the next look could be 15 s away).
+		if (!waitIfBusy || GetLastError() != ERROR_PIPE_BUSY
+		    || !WaitNamedPipeW(L"\\\\.\\pipe\\obuntu-win-wm", 150)) {
+			break;
+		}
+	}
 	if (h == INVALID_HANDLE_VALUE) return {};
 	DWORD written = 0;
 	QByteArray payload = line.endsWith('\n') ? line : (line + '\n');
 	WriteFile(h, payload.constData(), static_cast<DWORD>(payload.size()), &written, nullptr);
-	QByteArray buf(16384, '\0');
-	DWORD readN = 0;
+	// The reply is one JSON line. It can be larger than one pipe buffer (a single 16 KB read used to
+	// truncate the state once enough windows were open, and the truncated JSON was then silently dropped),
+	// so read until the newline or until the WM closes its end. Capped: this is a state snapshot, not a stream.
 	QByteArray out;
-	if (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &readN, nullptr) && readN > 0) {
-		out = buf.left(static_cast<int>(readN));
+	char buf[16384];
+	while (out.size() < 4 * 1024 * 1024) {
+		DWORD readN = 0;
+		if (!ReadFile(h, buf, sizeof(buf), &readN, nullptr) || readN == 0) break;
+		out.append(buf, static_cast<int>(readN));
+		if (out.endsWith('\n')) break;
 	}
 	CloseHandle(h);
 	return out;
@@ -5961,97 +7490,282 @@ QByteArray HyprlandSingleton::buildClientsJson() const {
 	return QJsonDocument(arr).toJson(QJsonDocument::Compact) + "\n";
 }
 
-void HyprlandSingleton::pollWm() {
-	if (g_wmPollInFlight.exchange(true)) return;
-	QPointer<HyprlandSingleton> self(this);
-	QThreadPool::globalInstance()->start([self]() {
-		const QByteArray raw = sendWmPipeRawSync(R"({"cmd":"get_state"})");
-		g_wmPollInFlight.store(false);
-		if (raw.isEmpty() || !self) return;
-		QMetaObject::invokeMethod(qGuiApp, [self, raw]() {
-			if (!self || raw == self->m_lastRawState) return;
-			self->m_lastRawState = raw;
-			auto doc = QJsonDocument::fromJson(raw);
-			QJsonObject st = doc.isObject() ? doc.object().value(QStringLiteral("state")).toObject() : QJsonObject{};
-			if (st.isEmpty()) return;
+// ---------------------------------------------------------------------------------------------
+// Push-driven refresh.
+//
+// The WM signals the auto-reset event Local\ObuntuWmStateChanged whenever its state changes and reports
+// `"push": true` in get_state. The signal carries no data and is never trusted for any: it only means
+// "go and look", and the look is the same authenticated get_state pipe call as before.
+//
+//   push live  -> no periodic poll; one safety poll per SysEvents heartbeat (15 s)
+//   otherwise  -> the old 1250 ms poll (older WM without `push`, pipe down / WM restarting, the event
+//                 could not be opened, or signals were evidently being lost)
+// ---------------------------------------------------------------------------------------------
+bool HyprlandSingleton::pushLive() const {
+	return m_pushNotifier != nullptr && m_wmPush && m_haveState && monoMs() >= m_fastPollUntilMs;
+}
 
-			const int activeWs = st.value(QStringLiteral("active_workspace")).toInt(1);
-			for (auto* ws : self->m_wsList) {
-				bool f = (ws->id() == activeWs);
-				ws->setFocused(f);
-				if (f) self->m_focusedWs = ws;
-			}
-			self->m_monitor->setActiveWorkspace(self->m_focusedWs);
+void HyprlandSingleton::updatePollCadence() {
+	const bool fast = userPresentNow() && !pushLive();
+	if (fast) {
+		if (!m_poll.isActive()) m_poll.start();
+	} else {
+		m_poll.stop();
+	}
+}
 
-			for (auto* t : self->m_ownedTops) t->deleteLater();
-			self->m_ownedTops.clear();
-			self->m_activeTop = nullptr;
-
-			QVariantList allTops;
-			QHash<int, QVariantList> perWs;
-			QSet<int> urgentWs;
-			for (const auto& v : st.value(QStringLiteral("windows")).toArray()) {
-				QJsonObject w = v.toObject();
-				qulonglong hwnd = static_cast<qulonglong>(w.value(QStringLiteral("hwnd")).toDouble());
+void HyprlandSingleton::ensurePushEvent() {
 #ifdef _WIN32
-				if (hwnd) {
-					HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
-					const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
-					if (ex & WS_EX_TOOLWINDOW) continue;
-					DWORD pid = 0;
-					GetWindowThreadProcessId(hw, &pid);
-					if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hw, GWL_STYLE) & WS_CAPTION) == 0) {
-						continue;
-					}
-				}
+	// Auto-reset events wake exactly ONE waiter, so only the desktop shell may wait on it: a second
+	// quickshell.exe (Security Center, Setup, ...) would silently steal wakeups. Those keep polling.
+	if (m_pushNotifier || !g_desktopShellMode) return;
+	// Session-local name, default DACL (owner + SYSTEM), SYNCHRONIZE only: we wait on it and never signal
+	// it. Whoever comes first (the WM or the shell) creates it; the other opens the same object.
+	// If the name is taken by some other kind of object or access is denied, this fails and we keep polling.
+	HANDLE ev = CreateEventExW(nullptr, L"Local\\ObuntuWmStateChanged", 0, SYNCHRONIZE);
+	if (!ev) return;
+	m_pushEvent = ev;
+	auto* notifier = new QWinEventNotifier(ev, this);
+	connect(notifier, &QWinEventNotifier::activated, this, [this](HANDLE) { onWmPushSignal(); });
+	notifier->setEnabled(true);
+	m_pushNotifier = notifier;
 #endif
-				QString addr = QString::number(hwnd, 16);
-				QString title = w.value(QStringLiteral("title")).toString();
-				QString appId = w.value(QStringLiteral("process_name")).toString();
-				if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
-				if (appId.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0
-				    && (title.isEmpty() || title.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0)) {
-					continue;
-				}
-				recordRunningProcessExe(appId, hwnd);
-				int wsId = w.value(QStringLiteral("workspace")).toInt(1);
-				bool focused = w.value(QStringLiteral("focused")).toBool(false);
-				bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
-				if (w.value(QStringLiteral("urgent")).toBool(false) && !focused) urgentWs.insert(wsId);
-				HyprWorkspace* wsPtr = minimized
-					? self->m_minimizedWs
-					: ((wsId >= 1 && wsId <= self->m_wsList.size()) ? self->m_wsList[wsId - 1] : self->m_focusedWs);
-				auto* top = new HyprToplevel(addr, title, appId, focused, wsPtr, self);
-				self->m_ownedTops.append(top);
-				allTops.append(QVariant::fromValue(top));
-				if (!minimized) perWs[wsId].append(QVariant::fromValue(top));
-				if (focused) self->m_activeTop = top;
-			}
-			for (auto* ws : self->m_wsList) {
-				ws->toplevels()->setValues(perWs.value(ws->id()));
-				ws->setUrgent(urgentWs.contains(ws->id()));
-			}
-			self->m_toplevels->setValues(allTops);
-			PanelWindow::ensureWorkAreasIntact();
-			emit self->stateChanged();
+}
 
-			if (activeWs != self->m_lastActiveWsId) {
-				self->m_lastActiveWsId = activeWs;
-				QVariantMap ev;
-				ev.insert(QStringLiteral("name"), QStringLiteral("workspacev2"));
-				ev.insert(QStringLiteral("data"), QStringLiteral("%1,%1").arg(activeWs));
-				emit self->rawEvent(ev);
-			}
-			const QString curAddr = self->m_activeTop ? self->m_activeTop->address() : QString();
-			if (curAddr != self->m_lastActiveAddr) {
-				self->m_lastActiveAddr = curAddr;
-				QVariantMap ev;
-				ev.insert(QStringLiteral("name"), QStringLiteral("activewindowv2"));
-				ev.insert(QStringLiteral("data"), curAddr);
-				emit self->rawEvent(ev);
-			}
+void HyprlandSingleton::onWmPushSignal() {
+	const qint64 now = monoMs();
+#ifdef _WIN32
+	// Storm guard: the event is supposed to be auto-reset. If some other process created it manual-reset
+	// (or hammers it) the notifier would spin the GUI thread; stop listening and poll instead for a while.
+	if (now - m_signalWindowStartMs > 1000) {
+		m_signalWindowStartMs = now;
+		m_signalCount = 0;
+	}
+	if (++m_signalCount > 60) {
+		if (auto* notifier = qobject_cast<QWinEventNotifier*>(m_pushNotifier)) {
+			notifier->setEnabled(false);
+			m_fastPollUntilMs = now + 30000;
+			updatePollCadence();
+			QTimer::singleShot(30000, this, [this]() {
+				if (auto* n = qobject_cast<QWinEventNotifier*>(m_pushNotifier)) n->setEnabled(true);
+			});
+		}
+		return;
+	}
+#endif
+	// A signal that arrives while a poll is in flight is remembered, never dropped: the reply being read
+	// may predate the change, so we look again the moment it lands.
+	if (m_pollInFlight) {
+		m_pendingReasons |= PollPush;
+		return;
+	}
+	if (m_coalesce.isActive()) return;
+	// Leading edge: the first signal after a quiet spell polls immediately, so a workspace switch is as
+	// instant as the pipe round-trip. Follow-ups inside the gap fold into ONE trailing poll, so the final
+	// state is always fetched. A sustained stream (an app animating its title) is paced down further.
+	if (now - m_burstWindowStartMs > 1000) {
+		m_burstWindowStartMs = now;
+		m_burstCount = 0;
+	}
+	const qint64 gap = (m_burstCount >= 6) ? 200 : 30;
+	const qint64 since = now - m_lastPollStartMs;
+	if (since >= gap) {
+		pollWm(PollPush);
+	} else {
+		// >= 20 ms keeps Qt off the 1 ms multimedia timer it uses for shorter intervals.
+		m_coalesce.start(static_cast<int>(qMax<qint64>(20, gap - since)));
+	}
+}
+
+void HyprlandSingleton::pollWm(int reason) {
+	if (m_pollInFlight) {
+		m_pendingReasons |= reason;
+		return;
+	}
+	m_pollInFlight = true;
+	m_lastPollStartMs = monoMs();
+	if (reason & PollPush) ++m_burstCount;
+	QPointer<HyprlandSingleton> self(this);
+	// Priority 1: ahead of any queued icon decodes in the (4-thread) global pool.
+	QThreadPool::globalInstance()->start([self, reason]() {
+		const QByteArray raw = sendWmPipeRawSync(R"({"cmd":"get_state"})", true);
+		auto* app = QCoreApplication::instance();
+		if (!app) return;
+		QMetaObject::invokeMethod(app, [self, raw, reason]() {
+			if (self) self->onPollFinished(raw, reason);
 		}, Qt::QueuedConnection);
-	});
+	}, 1);
+}
+
+void HyprlandSingleton::onPollFinished(const QByteArray& raw, int reasons) {
+	m_pollInFlight = false;
+	bool ok = false;
+	if (!raw.isEmpty()) {
+		if (raw == m_lastRawState) {
+			ok = true;
+		} else {
+			const QJsonDocument doc = QJsonDocument::fromJson(raw);
+			const QJsonObject st = doc.isObject() ? doc.object().value(QStringLiteral("state")).toObject() : QJsonObject{};
+			if (!st.isEmpty()) {
+				m_lastRawState = raw;
+				ok = true;
+				applyWmState(st, reasons);
+			}
+		}
+	}
+	if (!ok) {
+		// Pipe down or WM restarting: forget what we knew so the next good reply is applied in full
+		// (and `push` re-read), and fall back to the 1250 ms poll until then.
+		m_haveState = false;
+		m_wmPush = false;
+		m_lastRawState.clear();
+	}
+	updatePollCadence();
+
+	if (m_pendingReasons != 0) {
+		const int pending = m_pendingReasons;
+		m_pendingReasons = 0;
+		const qint64 since = monoMs() - m_lastPollStartMs;
+		if ((pending & PollExplicit) || since >= 30) {
+			pollWm(pending);
+		} else if (!m_coalesce.isActive()) {
+			m_coalesce.start(static_cast<int>(qMax<qint64>(20, 30 - since)));
+		}
+	}
+}
+
+void HyprlandSingleton::applyWmState(const QJsonObject& st, int reasons) {
+	m_wmPush = st.value(QStringLiteral("push")).toBool(false);
+	const bool hadState = m_haveState;
+	m_haveState = true;
+
+	HyprWorkspace* const prevFocusedWs = m_focusedWs;
+	HyprToplevel* const prevActive = m_activeTop;
+
+	const int activeWs = st.value(QStringLiteral("active_workspace")).toInt(1);
+	for (auto* ws : m_wsList) {
+		const bool f = (ws->id() == activeWs);
+		ws->setFocused(f);
+		if (f) m_focusedWs = ws;
+	}
+	m_monitor->setActiveWorkspace(m_focusedWs);
+
+	// Toplevels are stable objects keyed by HWND, updated in place. Each emits changed() only when its
+	// own title / focus / workspace changed, and a model's `values` only changes when its membership or
+	// order does: one retitled window no longer rebuilds every toplevel (and every Dock / Expose delegate
+	// bound to them). This is also how the Linux Quickshell models these QML files were written for behave.
+	QList<QObject*> allTops;
+	QHash<int, QList<QObject*>> perWs;
+	QSet<int> urgentWs;
+	QSet<quint64> seen;
+	QList<HyprToplevel*> ordered;
+	HyprToplevel* active = nullptr;
+	// Everything the WM promises to signal (who exists, where, minimised, focus, active workspace).
+	// Geometry and background titles are deliberately left out.
+	QString sig = QString::number(activeWs) + QLatin1Char('|');
+	bool membershipChanged = false;
+
+	const QJsonArray windows = st.value(QStringLiteral("windows")).toArray();
+	for (const auto& v : windows) {
+		const QJsonObject w = v.toObject();
+		const quint64 hwnd = static_cast<quint64>(w.value(QStringLiteral("hwnd")).toDouble());
+		if (seen.contains(hwnd)) continue;
+#ifdef _WIN32
+		if (hwnd) {
+			HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+			const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+			if (ex & WS_EX_TOOLWINDOW) continue;
+			DWORD pid = 0;
+			GetWindowThreadProcessId(hw, &pid);
+			if (pid == GetCurrentProcessId() && (GetWindowLongPtrW(hw, GWL_STYLE) & WS_CAPTION) == 0) {
+				continue;
+			}
+		}
+#endif
+		const QString title = w.value(QStringLiteral("title")).toString();
+		QString appId = w.value(QStringLiteral("process_name")).toString();
+		if (appId.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) appId.chop(4);
+		if (appId.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0
+		    && (title.isEmpty() || title.compare(QStringLiteral("quickshell"), Qt::CaseInsensitive) == 0)) {
+			continue;
+		}
+		const int wsId = w.value(QStringLiteral("workspace")).toInt(1);
+		const bool focused = w.value(QStringLiteral("focused")).toBool(false);
+		const bool minimized = w.value(QStringLiteral("minimized")).toBool(false);
+		if (w.value(QStringLiteral("urgent")).toBool(false) && !focused) urgentWs.insert(wsId);
+		HyprWorkspace* wsPtr = minimized
+			? m_minimizedWs
+			: ((wsId >= 1 && wsId <= m_wsList.size()) ? m_wsList[wsId - 1] : m_focusedWs);
+
+		HyprToplevel* top = m_topByHwnd.value(hwnd, nullptr);
+		if (!top) {
+			recordRunningProcessExe(appId, hwnd);
+			top = new HyprToplevel(QString::number(hwnd, 16), title, appId, focused, wsPtr, this);
+			m_topByHwnd.insert(hwnd, top);
+			membershipChanged = true;
+		} else {
+			top->update(title, appId, focused, wsPtr);
+		}
+		seen.insert(hwnd);
+		ordered.append(top);
+		allTops.append(top);
+		if (!minimized) perWs[wsId].append(top);
+		if (focused) active = top;
+		sig += QString::number(hwnd, 16) + QLatin1Char(':') + QString::number(wsId)
+			+ (minimized ? QLatin1Char('m') : QLatin1Char('-')) + (focused ? QLatin1Char('f') : QLatin1Char('-'))
+			+ QLatin1Char(',');
+	}
+
+	QList<HyprToplevel*> removed;
+	for (auto it = m_topByHwnd.begin(); it != m_topByHwnd.end();) {
+		if (!seen.contains(it.key())) {
+			removed.append(it.value());
+			it = m_topByHwnd.erase(it);
+			membershipChanged = true;
+		} else {
+			++it;
+		}
+	}
+
+	m_ownedTops = ordered;
+	m_activeTop = active;
+	for (auto* ws : m_wsList) {
+		ws->toplevels()->setObjects(perWs.value(ws->id()));
+		ws->setUrgent(urgentWs.contains(ws->id()));
+	}
+	const bool listChanged = m_toplevels->setObjects(allTops);
+	// Only after every model stopped handing them out.
+	for (HyprToplevel* gone : removed) gone->deleteLater();
+
+	PanelWindow::ensureWorkAreasIntact();
+	if (!hadState || listChanged || m_focusedWs != prevFocusedWs || m_activeTop != prevActive) {
+		emit stateChanged();
+	}
+	if (membershipChanged) scheduleIdleTrim(); // delegates were created / destroyed: collect once it is quiet
+
+	// A safety-timer poll that discovers a change the WM should have signalled means signals are being
+	// lost (stolen by another waiter, or a WM without working push). Poll at the old pace for a while.
+	const bool structChanged = (sig != m_structSig);
+	m_structSig = sig;
+	if (hadState && structChanged && reasons == PollTimer && pushLive()) {
+		m_fastPollUntilMs = monoMs() + 120000;
+	}
+
+	if (activeWs != m_lastActiveWsId) {
+		m_lastActiveWsId = activeWs;
+		QVariantMap ev;
+		ev.insert(QStringLiteral("name"), QStringLiteral("workspacev2"));
+		ev.insert(QStringLiteral("data"), QStringLiteral("%1,%1").arg(activeWs));
+		emit rawEvent(ev);
+	}
+	const QString curAddr = m_activeTop ? m_activeTop->address() : QString();
+	if (curAddr != m_lastActiveAddr) {
+		m_lastActiveAddr = curAddr;
+		QVariantMap ev;
+		ev.insert(QStringLiteral("name"), QStringLiteral("activewindowv2"));
+		ev.insert(QStringLiteral("data"), curAddr);
+		emit rawEvent(ev);
+	}
 }
 
 void HyprlandSingleton::dispatch(const QString& request) {
@@ -6490,25 +8204,44 @@ void UPowerDevice::refresh() {
 #ifdef _WIN32
 	SYSTEM_POWER_STATUS sps{};
 	if (GetSystemPowerStatus(&sps)) {
-		m_present = (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100);
-		m_pct = m_present ? (static_cast<qreal>(sps.BatteryLifePercent) / 100.0) : 1.0;
+		const bool present = (sps.BatteryFlag != 128 && sps.BatteryLifePercent <= 100);
+		const qreal pct = present ? (static_cast<qreal>(sps.BatteryLifePercent) / 100.0) : 1.0;
+		int state = 2; // Discharging
+		qint64 timeToEmpty = 0;
 		if (sps.ACLineStatus == 1) {
-			m_state = (sps.BatteryLifePercent >= 99) ? 4 : 1;
-			m_timeToEmpty = 0;
-			m_timeToFull = 0;
+			state = (sps.BatteryLifePercent >= 99) ? 4 : 1;
 		} else {
-			m_state = 2; // Discharging
-			m_timeToEmpty = (sps.BatteryLifeTime != static_cast<DWORD>(-1)) ? static_cast<qint64>(sps.BatteryLifeTime) : 0;
-			m_timeToFull = 0;
+			timeToEmpty = (sps.BatteryLifeTime != static_cast<DWORD>(-1)) ? static_cast<qint64>(sps.BatteryLifeTime) : 0;
 		}
+		// Only tell QML when something it can show actually changed (this used to fire every 15 s regardless).
+		if (present == m_present && pct == m_pct && state == m_state
+		    && timeToEmpty == m_timeToEmpty && m_timeToFull == 0) {
+			return;
+		}
+		m_present = present;
+		m_pct = pct;
+		m_state = state;
+		m_timeToEmpty = timeToEmpty;
+		m_timeToFull = 0;
 		emit changed();
 	}
 #endif
 }
 
 UPowerSingleton::UPowerSingleton(QObject* parent) : QObject(parent), m_dev(new UPowerDevice(this)) {
-	connect(&m_timer, &QTimer::timeout, m_dev, &UPowerDevice::refresh);
-	m_timer.start(15000);
+	// Event-driven: the kernel power manager reports AC <-> battery and every battery-percentage step.
+	// The shared heartbeat re-reads once a minute for the "time remaining" estimate, which has no event.
+	QTimer::singleShot(0, this, [this]() {
+		SysEvents* se = SysEvents::instance();
+		connect(se, &SysEvents::powerStatusChanged, m_dev, &UPowerDevice::refresh);
+		connect(se, &SysEvents::userPresentChanged, m_dev, [this](bool present) {
+			if (present) m_dev->refresh();
+		});
+		connect(se, &SysEvents::heartbeat, m_dev, [this]() {
+			if ((++m_beat % 4) == 0) m_dev->refresh();
+		});
+		m_dev->refresh();
+	});
 }
 
 // ============================================================================
@@ -6571,24 +8304,78 @@ PwNode::PwNode(const QString& deviceId, const QString& friendlyName, bool isSink
 
 PipewireSingleton::PipewireSingleton(QObject* parent)
 	: QObject(parent), m_nodes(new ObjectModel(this)) {
+	g_pipewireInstance = this;
 	refresh();
-	connect(&m_refreshTimer, &QTimer::timeout, this, [this]() {
+	// No more 12 s volume poll: Core Audio calls back when the default sink / source volume or mute
+	// changes, when the default device changes and when devices come and go (AudioWatch).
+	m_refreshDebounce.setSingleShot(true);
+	m_refreshDebounce.setInterval(400);
+	connect(&m_refreshDebounce, &QTimer::timeout, this, [this]() { refresh(); });
 #ifdef _WIN32
-		if (m_defaultSink && m_defaultSink->audio()) {
-			qreal v = 0.5; bool m = false;
-			if (queryEndpointVolume(m_defaultSink->name(), true, v, m)) {
-				m_defaultSink->audio()->updateFromSystem(v, m);
-			}
-		}
-		if (m_defaultSource && m_defaultSource->audio()) {
-			qreal v = 0.5; bool m = false;
-			if (queryEndpointVolume(m_defaultSource->name(), false, v, m)) {
-				m_defaultSource->audio()->updateFromSystem(v, m);
-			}
-		}
-#endif
+	QTimer::singleShot(0, this, [this]() {
+		AudioWatch::get().ensure();
+		syncDefaultVolumes();
 	});
-	m_refreshTimer.start(12000);
+#endif
+}
+
+void PipewireSingleton::syncDefaultVolumes() {
+#ifdef _WIN32
+	AudioWatch& aw = AudioWatch::get();
+	qreal v = 0.5;
+	bool m = false;
+	if (m_defaultSink && m_defaultSink->audio() && m_defaultSink->name() == aw.defaultId(true)
+	    && aw.snapshot(true, v, m) == AudioWatch::Ok) {
+		m_defaultSink->audio()->updateFromSystem(v, m);
+	}
+	if (m_defaultSource && m_defaultSource->audio() && m_defaultSource->name() == aw.defaultId(false)
+	    && aw.snapshot(false, v, m) == AudioWatch::Ok) {
+		m_defaultSource->audio()->updateFromSystem(v, m);
+	}
+#endif
+}
+
+void PipewireSingleton::onAudioWatch(bool volumeChanged, bool defaultChanged, bool devicesChanged) {
+#ifdef _WIN32
+	if (devicesChanged) {
+		// A device appeared, vanished or changed state: rebuild the node list once things settle.
+		m_refreshDebounce.start();
+		return;
+	}
+	if (defaultChanged) {
+		// The default moved (possibly from Windows' own UI): re-point at the node we already have.
+		AudioWatch& aw = AudioWatch::get();
+		const QString sinkId = aw.defaultId(true);
+		const QString sourceId = aw.defaultId(false);
+		bool sinkFound = sinkId.isEmpty();
+		bool sourceFound = sourceId.isEmpty();
+		for (PwNode* n : m_owned) {
+			if (!n || n->isStream()) continue;
+			if (n->isSink() && n->name() == sinkId) {
+				sinkFound = true;
+				if (m_defaultSink != n) {
+					m_defaultSink = n;
+					emit defaultAudioSinkChanged();
+				}
+			} else if (!n->isSink() && n->name() == sourceId) {
+				sourceFound = true;
+				if (m_defaultSource != n) {
+					m_defaultSource = n;
+					emit defaultAudioSourceChanged();
+				}
+			}
+		}
+		if (!sinkFound || !sourceFound) {
+			m_refreshDebounce.start();
+			return;
+		}
+	}
+	if (volumeChanged || defaultChanged) syncDefaultVolumes();
+#else
+	Q_UNUSED(volumeChanged);
+	Q_UNUSED(defaultChanged);
+	Q_UNUSED(devicesChanged);
+#endif
 }
 
 void PipewireSingleton::refresh() {

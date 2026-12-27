@@ -38,6 +38,7 @@ target_link_libraries(quickshell PRIVATE
 	psapi
 	powrprof
 	pdh
+	wtsapi32
 )
 
 # Provide `qs.exe` alias matching Obuntu Linux (`qs -p /usr/share/obuntu/quickshell/shell.qml ...`)

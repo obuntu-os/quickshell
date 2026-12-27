@@ -60,6 +60,7 @@ int main(int argc, char* argv[]) {
 	// Native Qt6 threaded D3D11 render loop + QV4 x86-64 JIT give silky 60 FPS scrolling & instant App Center / MenuOverlay search.
 	// (Override via QSG_RENDER_LOOP / QV4_FORCE_INTERPRETER env vars only if explicitly requested.)
 #endif
+	qswin::configureProcessEnvironment();
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
 	app.setApplicationVersion(QStringLiteral(QUICKSHELL_WIN_VERSION));
@@ -165,6 +166,10 @@ int main(int argc, char* argv[]) {
 		return 0;
 	}
 
+	// Only the always-running desktop shell consumes the WM's push event (see setDesktopShellMode()).
+	const bool isDesktopShell = fi.fileName().compare(QStringLiteral("shell.qml"), Qt::CaseInsensitive) == 0;
+	qswin::setDesktopShellMode(isDesktopShell);
+
 	engine.load(targetUrl);
 	if (engine.rootObjects().isEmpty()) {
 		QTextStream(stderr) << "quickshell: failed to load " << targetUrl.toString() << "\n";
@@ -172,17 +177,15 @@ int main(int argc, char* argv[]) {
 	}
 
 	// Desktop shell mode (`shell.qml`): never quit the shell if a popup or FloatingWindow closes!
-	if (fi.fileName().compare(QStringLiteral("shell.qml"), Qt::CaseInsensitive) == 0) {
+	if (isDesktopShell) {
 		app.setQuitOnLastWindowClosed(false);
 	}
 
-	// Post-startup + post-Late.qml + periodic idle memory trim (zero visual impact, drops Private/WS sharply)
+	// JS garbage collection after start-up has settled (once Late.qml is in). There is no periodic GC
+	// timer any more: after that the heap is collected following activity (see setActiveQmlEngine()).
 	qswin::setActiveQmlEngine(&engine);
 	QTimer::singleShot(2500, &engine, []() { qswin::performMemoryTrim(); });
 	QTimer::singleShot(7000, &engine, []() { qswin::performMemoryTrim(); });
-	auto* idleGc = new QTimer(&engine);
-	QObject::connect(idleGc, &QTimer::timeout, &engine, []() { qswin::performMemoryTrim(); });
-	idleGc->start(120000);
 
 	return app.exec();
 }

@@ -1,11 +1,12 @@
 #pragma once
 
 #include <QColor>
-#include <QFileSystemWatcher>
+#include <QHash>
 #include <QImage>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -25,6 +26,11 @@
 
 namespace qswin {
 
+// Must run before QGuiApplication exists (process-wide environment defaults).
+void configureProcessEnvironment();
+// `true` only for the always-running desktop shell (`shell.qml`): it alone consumes the WM's
+// auto-reset push event, so a second quickshell.exe (Security Center, Setup) can never steal a wakeup.
+void setDesktopShellMode(bool isDesktopShell);
 void setActiveQmlEngine(QQmlEngine* engine);
 void performMemoryTrim();
 void scheduleIdleTrim();
@@ -51,12 +57,83 @@ public:
 	QVariantList values() const { return m_values; }
 	void setValues(const QVariantList& v) {
 		m_values = v;
+		m_objs.clear();
+		m_objsValid = false;
 		emit valuesChanged();
+	}
+	// Same objects in the same order as last time: nothing to tell QML (returns false).
+	// Upstream Quickshell models behave the same way: `values` only changes when membership or order does.
+	bool setObjects(const QList<QObject*>& objs) {
+		if (m_objsValid && objs == m_objs) return false;
+		m_objsValid = true;
+		m_objs = objs;
+		QVariantList v;
+		v.reserve(objs.size());
+		for (QObject* o : objs) v.append(QVariant::fromValue(o));
+		m_values = v;
+		emit valuesChanged();
+		return true;
 	}
 signals:
 	void valuesChanged();
 private:
 	QVariantList m_values;
+	QList<QObject*> m_objs;
+	bool m_objsValid = false;
+};
+
+// ============================================================================
+// SysEvents: one process-wide hub that turns OS notifications into Qt signals so nothing has to poll.
+//   - session lock:   WTSRegisterSessionNotification + EVENT_SYSTEM_DESKTOPSWITCH (hints only; the answer
+//                     always comes from isWindowsSessionLocked(), exactly like the old 6 s poll)
+//   - display on/off, AC/battery: PowerSettingRegisterNotification (kernel callback, not a window message)
+//   - work area:      WM_SETTINGCHANGE / WM_DISPLAYCHANGE (hints only; the work area is re-read)
+//   - heartbeat():    the single slow safety tick every periodic safety net shares (one wakeup, not five)
+// Window messages can be posted by any same-user process, so no handler trusts their parameters.
+// ============================================================================
+class SysEvents : public QObject {
+	Q_OBJECT
+public:
+	static SysEvents* instance();
+	~SysEvents() override;
+	bool sessionLocked() const { return m_locked; }
+	bool displayOn() const { return m_displayOn; }
+	// Someone can see the desktop: display on and session unlocked. Sampling pauses while this is false.
+	bool userPresent() const { return m_displayOn && !m_locked; }
+	static constexpr int kHeartbeatMs = 15000;
+	// Internal: entry points for the Win32 callbacks (GUI thread).
+	void onNativeMessage(quint32 msg, quint64 wParam);
+	void onDesktopSwitch();
+	void onPowerSetting(int which, quint32 value);
+	void onResume();
+signals:
+	void sessionLockedChanged(bool locked);
+	void displayOnChanged(bool on);
+	void userPresentChanged(bool present);
+	void powerStatusChanged();
+	void workAreaMaybeChanged();
+	void heartbeat();
+private:
+	explicit SysEvents(QObject* parent = nullptr);
+	void recheckLock();
+	void settleLockRechecks();
+	void tryRegisterSessionNotifications();
+	void unregisterOsCallbacks();
+	void setPresenceInputs(bool locked, bool displayOn);
+	QTimer m_heartbeat;
+	QTimer m_lockFallback;
+	QTimer m_settle;
+	QTimer m_workAreaDebounce;
+	int m_settleStep = 0;
+	bool m_locked = false;
+	bool m_displayOn = true;
+	bool m_wtsRegistered = false;
+	bool m_desktopHook = false;
+	qint64 m_lockHintUntilMs = 0;
+	void* m_hwnd = nullptr;
+	void* m_winEventHook = nullptr;
+	void* m_powerHandles[3] = { nullptr, nullptr, nullptr };
+	void* m_suspendHandle = nullptr;
 };
 
 // ============================================================================
@@ -70,7 +147,7 @@ class QsScreen : public QObject {
 	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio NOTIFY geometryChanged)
 public:
 	explicit QsScreen(QScreen* s, QObject* parent = nullptr);
-	QScreen* raw() const { return m_screen; }
+	QScreen* raw() const { return m_screen.data(); }
 	QString name() const { return m_screen ? m_screen->name() : QStringLiteral("DISPLAY1"); }
 	int width() const { return m_screen ? m_screen->geometry().width() : 1920; }
 	int height() const { return m_screen ? m_screen->geometry().height() : 1080; }
@@ -78,7 +155,8 @@ public:
 signals:
 	void geometryChanged();
 private:
-	QScreen* m_screen = nullptr;
+	// QPointer: Windows deletes the QScreen when a monitor sleeps or is unplugged, while bindings still hold the wrapper.
+	QPointer<QScreen> m_screen;
 };
 
 // ============================================================================
@@ -162,11 +240,14 @@ signals:
 	void delegateChanged();
 	void instancesChanged();
 private:
-	void rebuild();
+	void rebuild(bool discardAll = false);
 	QVariant m_model;
 	QQmlComponent* m_delegate = nullptr;
 	QVariantList m_instances;
 	QList<QObject*> m_owned;
+	// Parallel to m_owned: the model value and the context each instance was built for.
+	QVariantList m_keys;
+	QList<QQmlContext*> m_ctxs;
 	bool m_complete = false;
 };
 
@@ -501,6 +582,11 @@ private:
 	int m_implicitWidth = 0;
 	int m_implicitHeight = 0;
 	bool m_appbarRegistered = false;
+	// Warm panels keep their D3D11 device, scene graph and render thread while hidden so reopening is
+	// instant; after a long idle spell they are released (m_cooled) and rebuilt on the next show.
+	bool m_keepWarm = true;
+	bool m_cooled = false;
+	QTimer* m_coolTimer = nullptr;
 	QString m_layerNs;
 	QList<QObject*> m_nonVisual;
 };
@@ -625,6 +711,8 @@ private:
 	quint64 m_grabGen = 0;
 	int m_implicitWidth = 300;
 	int m_implicitHeight = 200;
+	bool m_cooled = false;
+	QTimer* m_coolTimer = nullptr;
 	QList<QObject*> m_nonVisual;
 };
 
@@ -641,6 +729,8 @@ public:
 	bool waitForEnd() const { return m_waitForEnd; }
 	void setWaitForEnd(bool v) { m_waitForEnd = v; }
 	void reset() { m_text.clear(); }
+	// Puts back the text a reset() cleared when a builtin's output is byte-identical to its last run (no signals).
+	void restoreSilently(const QString& t) { m_text = t; }
 	void append(const QByteArray& bytes) {
 		m_text.append(QString::fromUtf8(bytes));
 		emit textChanged();
@@ -682,7 +772,7 @@ public:
 	explicit QsProcess(QObject* parent = nullptr);
 	~QsProcess() override;
 	QStringList command() const { return m_command; }
-	void setCommand(const QStringList& c) { m_command = c; emit commandChanged(); }
+	void setCommand(const QStringList& c) { m_command = c; m_hotKind = -1; emit commandChanged(); }
 	bool running() const { return m_running; }
 	void setRunning(bool r);
 	bool stdinEnabled() const { return m_stdinEnabled; }
@@ -694,7 +784,7 @@ public:
 	QString workingDirectory() const { return m_workingDirectory; }
 	void setWorkingDirectory(const QString& d) { if (m_workingDirectory != d) { m_workingDirectory = d; emit workingDirectoryChanged(); } }
 	QObject* stdoutObj() const { return m_stdout; }
-	void setStdoutObj(QObject* o) { m_stdout = o; emit stdoutChanged(); }
+	void setStdoutObj(QObject* o) { m_stdout = o; m_hasLastOut = false; emit stdoutChanged(); }
 	QObject* stderrObj() const { return m_stderr; }
 	void setStderrObj(QObject* o) { m_stderr = o; emit stderrChanged(); }
 	Q_INVOKABLE void startDetached();
@@ -716,9 +806,14 @@ private:
 	void startProc();
 	void stopProc();
 	void emitStdoutBytes(const QByteArray& bytes, bool finishStream);
-	void emitBarstatSample();
+	void emitBarstatSample(bool baselineOnly = false);
 	void finishBuiltinImmediate(const QByteArray& stdoutBytes, int exitCode = 0);
+	// For builtins whose QML handler is a plain assignment: byte-identical output is not delivered again.
+	void finishBuiltinDeduped(const QByteArray& stdoutBytes);
 	bool tryStartBuiltinWindowsProc();
+	bool tryStartHotBuiltin();
+	int classifyHotBuiltin() const;
+	void onUserPresentChanged(bool present);
 	QStringList m_command;
 	bool m_running = false;
 	bool m_complete = false;
@@ -735,6 +830,12 @@ private:
 	quint64 m_prevUser = 0;
 	bool m_hasCpuBaseline = false;
 	bool m_prevLocked = false;
+	// Cached classification of m_command for the builtins QML re-runs on a timer (-1 = not classified yet).
+	int m_hotKind = -1;
+	bool m_hasLastOut = false;
+	QByteArray m_lastOut;
+	QByteArray m_lastBarstatLine;
+	QMetaObject::Connection m_sysConn;
 };
 
 class FileView : public QObject, public QQmlParserStatus {
@@ -745,6 +846,7 @@ class FileView : public QObject, public QQmlParserStatus {
 	Q_PROPERTY(bool printErrors READ printErrors WRITE setPrintErrors NOTIFY printErrorsChanged)
 public:
 	explicit FileView(QObject* parent = nullptr);
+	~FileView() override;
 	QString path() const { return m_path; }
 	void setPath(const QString& p);
 	bool watchChanges() const { return m_watch; }
@@ -765,6 +867,7 @@ signals:
 	void fileChanged();
 private:
 	void attachWatch();
+	void onWatchEvent();
 	QString resolvedPath() const;
 	QString m_path;
 	QString m_text;
@@ -773,7 +876,9 @@ private:
 	bool m_complete = false;
 	qint64 m_lastMtimeMs = -1;
 	qint64 m_lastSize = -1;
-	QFileSystemWatcher m_watcher;
+	// Subscription on the process-wide DirWatch (one watcher thread for every FileView, not one each).
+	quint64 m_watchId = 0;
+	QString m_watchPath;
 };
 
 class IpcHandler : public QObject {
@@ -809,6 +914,7 @@ signals:
 private:
 	QVariantList m_screens;
 	QList<QsScreen*> m_owned;
+	QList<QScreen*> m_ownedRaw;
 };
 
 // ============================================================================
@@ -887,11 +993,14 @@ public:
 	HyprWorkspace* workspace() const { return m_ws; }
 	QVariantMap lastIpcObject() const { return m_ipc; }
 	QObject* wayland() { return this; }
+	// Applies a fresh WM snapshot to this (stable) object; emits changed() only when something differs.
+	bool update(const QString& title, const QString& appId, bool focused, HyprWorkspace* ws);
 	Q_INVOKABLE void activate();
 	Q_INVOKABLE void close();
 signals:
 	void changed();
 private:
+	void rebuildIpc();
 	QString m_addr, m_title, m_appId;
 	bool m_focused = false;
 	HyprWorkspace* m_ws = nullptr;
@@ -923,7 +1032,14 @@ signals:
 	void stateChanged();
 	void rawEvent(const QVariant& event);
 private:
-	void pollWm();
+	enum PollReason { PollTimer = 1, PollPush = 2, PollExplicit = 4 };
+	void pollWm(int reason = PollExplicit);
+	void onPollFinished(const QByteArray& raw, int reasons);
+	void applyWmState(const QJsonObject& st, int reasons);
+	void onWmPushSignal();
+	void ensurePushEvent();
+	void updatePollCadence();
+	bool pushLive() const;
 	QByteArray sendPipeRaw(const QByteArray& line);
 	QJsonObject sendPipeJson(const QByteArray& line);
 	ObjectModel* m_workspaces = nullptr;
@@ -939,6 +1055,23 @@ private:
 	QString m_lastActiveAddr;
 	int m_lastActiveWsId = 1;
 	QTimer m_poll;
+	// --- push-driven refresh (Local\ObuntuWmStateChanged) ---
+	QHash<quint64, HyprToplevel*> m_topByHwnd;
+	QVariantList m_allTopsCache;
+	QTimer m_coalesce;
+	QObject* m_pushNotifier = nullptr;
+	void* m_pushEvent = nullptr;
+	bool m_pollInFlight = false;
+	int m_pendingReasons = 0;
+	bool m_wmPush = false;
+	bool m_haveState = false;
+	qint64 m_lastPollStartMs = 0;
+	qint64 m_burstWindowStartMs = 0;
+	int m_burstCount = 0;
+	qint64 m_fastPollUntilMs = 0;
+	qint64 m_signalWindowStartMs = 0;
+	int m_signalCount = 0;
+	QString m_structSig;
 };
 
 // ============================================================================
@@ -1059,7 +1192,7 @@ public:
 	UPowerDevice* displayDevice() const { return m_dev; }
 private:
 	UPowerDevice* m_dev = nullptr;
-	QTimer m_timer;
+	int m_beat = 0;
 };
 
 class PwNodeAudio : public QObject {
@@ -1073,6 +1206,7 @@ public:
 	bool muted() const { return m_muted; }
 	void setMuted(bool m);
 	void updateFromSystem(qreal v, bool m);
+	quint32 streamPid() const { return m_streamPid; }
 signals:
 	void changed();
 private:
@@ -1123,15 +1257,18 @@ public:
 	void setPreferredDefaultAudioSource(PwNode* node);
 	ObjectModel* nodes() const { return m_nodes; }
 	void refresh();
+	// Called (GUI thread) when Core Audio reports a volume/mute change or a device change.
+	void onAudioWatch(bool volumeChanged, bool defaultChanged, bool devicesChanged);
 signals:
 	void defaultAudioSinkChanged();
 	void defaultAudioSourceChanged();
 private:
+	void syncDefaultVolumes();
 	ObjectModel* m_nodes = nullptr;
 	QList<PwNode*> m_owned;
 	PwNode* m_defaultSink = nullptr;
 	PwNode* m_defaultSource = nullptr;
-	QTimer m_refreshTimer;
+	QTimer m_refreshDebounce;
 };
 
 class PwObjectTracker : public QObject {
