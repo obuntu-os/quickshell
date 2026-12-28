@@ -557,6 +557,10 @@ public:
 	}
 	QByteArray read(const QString& path) { return entry(path, true).data; }
 	bool exists(const QString& path) { return entry(path, false).exists; }
+	// Next read of every entry re-stats its file (one syscall each); see noteUserCommand().
+	void markAllDirty() {
+		for (auto it = m_files.begin(); it != m_files.end(); ++it) it->dirty = true;
+	}
 private:
 	QHash<QString, CachedFile> m_files;
 };
@@ -2533,12 +2537,20 @@ public:
 			bind(true);
 			bind(false);
 			m_lastVerifyMs = now;
-		} else if (now - m_lastVerifyMs > 60000) {
+			m_forceVerify = false;
+		} else if (m_forceVerify || now - m_lastVerifyMs > 60000) {
+			m_forceVerify = false;
 			m_lastVerifyMs = now;
 			verify();
 		}
 		return true;
 	}
+
+	// GUI thread: this process just changed something itself (volume wheel, slider, default device).
+	// The callback for it arrives asynchronously, so make the next reader look for itself (two cheap
+	// calls through the interfaces we already hold) instead of serving a value that is one step behind.
+	void forceVerify() { m_forceVerify = true; }
+	void noteDefaultDeviceSet() { m_rebind.store(true); }
 
 	Result snapshot(bool render, qreal& vol, bool& muted) {
 		if (!ensure()) return Unavailable;
@@ -2740,6 +2752,7 @@ private:
 	bool m_comInit = false;
 	bool m_quitHooked = false;
 	bool m_shutdown = false;
+	bool m_forceVerify = false;
 };
 
 void audioWatchDeliver() {
@@ -2863,6 +2876,7 @@ void setEndpointVolume(const QString& deviceId, bool isSink, qreal vol, bool app
 		pEnum->Release();
 	}
 	if (needUninit) CoUninitialize();
+	AudioWatch::get().forceVerify();
 }
 
 // ============================================================================
@@ -2896,6 +2910,8 @@ public:
 		tsState = m_tsState;
 		vpnUp = m_vpnUp;
 	}
+
+	void markDirty() { m_dirty.store(true); }
 
 	void shutdown() {
 		if (m_ifaceHandle) { CancelMibChangeNotify2(m_ifaceHandle); m_ifaceHandle = nullptr; }
@@ -3051,6 +3067,15 @@ private:
 
 void queryWindowsNetwork(QString& netText, QString& tsState, bool& vpnUp) {
 	NetWatch::get().query(netText, tsState, vpnUp);
+}
+
+// QML just ran a command of its own (a click, a wheel turn, a panel action - not one of the periodic
+// polls). It may have changed the very things the status caches hold, and the OS notification for that
+// arrives asynchronously, so the next status read looks for itself once. Only sets flags.
+void noteUserCommand() {
+	NetWatch::get().markDirty();
+	AudioWatch::get().forceVerify();
+	FileCache::get().markAllDirty();
 }
 
 void queryWindowsBattery(QString& batPct, QString& batStatus) {
@@ -3457,6 +3482,7 @@ bool setWindowsDefaultAudioEndpoint(const QString& deviceId) {
 		pPolicy->Release();
 	}
 	if (needUninit) CoUninitialize();
+	if (ok) AudioWatch::get().noteDefaultDeviceSet();
 	return ok;
 }
 
@@ -5015,6 +5041,9 @@ void PanelWindow::setLayerNamespace(const QString& ns) {
 		                       || ns == QStringLiteral("obuntu-notify")
 		                       || ns == QStringLiteral("obuntu-bar"));
 		m_keepWarm = keepWarm;
+		// The launcher and the app grid are the two surfaces opened by a hotkey many times an hour and the
+		// heaviest to rebuild, so they stay warm for good; the rest may cool down after a long idle spell.
+		m_coolable = (ns != QStringLiteral("obuntu-launcher") && ns != QStringLiteral("obuntu-appgrid"));
 		m_cooled = false;
 		setPersistentSceneGraph(keepWarm);
 		setPersistentGraphics(keepWarm);
@@ -5136,7 +5165,7 @@ void PanelWindow::hideEvent(QHideEvent* ev) {
 	// open is instant. If it then sits unused for a long spell, give all of that back; the first open
 	// afterwards rebuilds it (once), and it is warm again from then on.
 	const int secs = warmSeconds(false);
-	if (m_keepWarm && !m_cooled && secs > 0) {
+	if (m_keepWarm && m_coolable && !m_cooled && secs > 0) {
 		if (!m_coolTimer) {
 			m_coolTimer = new QTimer(this);
 			m_coolTimer->setSingleShot(true);
@@ -5650,6 +5679,9 @@ void QsProcess::componentComplete() {
 
 void QsProcess::startDetached() {
 	if (m_command.isEmpty()) return;
+#ifdef _WIN32
+	noteUserCommand();
+#endif
 	if (tryHandleInProcessIpcCommand(m_command.first(), m_command.mid(1))) return;
 	if ((m_command.first() == QStringLiteral("bash") || m_command.first() == QStringLiteral("sh"))
 	    && m_command.size() >= 3 && tryHandleDirectShellSnippet(m_command[2])) {
@@ -5944,6 +5976,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 	// Hot path first: the commands QML re-runs every few seconds skip the long chain below entirely.
 	if (m_hotKind < 0) m_hotKind = classifyHotBuiltin();
 	if (m_hotKind != HotNone) return tryStartHotBuiltin();
+	noteUserCommand();
 
 	const QString first = effCmd.first();
 	const QString joined = effCmd.join(QLatin1Char(' '));
@@ -6749,6 +6782,9 @@ void QsProcess::startProc() {
 			m_proc->deleteLater();
 			m_proc = nullptr;
 		}
+#ifdef _WIN32
+		noteUserCommand(); // whatever it changed is on disk / in the OS now: QML's follow-up read must see it
+#endif
 		m_running = false;
 		emit runningChanged();
 		emit exited(code, static_cast<int>(st));
@@ -7063,6 +7099,9 @@ void QuickshellSingleton::execDetached(const QVariant& argv) const {
 	if (argv.canConvert<QStringList>()) list = argv.toStringList();
 	else if (argv.canConvert<QString>()) list = QProcess::splitCommand(argv.toString());
 	if (list.isEmpty()) return;
+#ifdef _WIN32
+	noteUserCommand();
+#endif
 
 	// Unwrap simple `bash -lc "<cmd>"` / `sh -c "<cmd>"` wrappers used by TopBar.qml (`bar.runCmd`)
 	// and Dock.qml (`dock.launch`) BEFORE checking in-process QML interceptors!

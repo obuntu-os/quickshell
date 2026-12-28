@@ -587,6 +587,7 @@ private:
 	// Warm panels keep their D3D11 device, scene graph and render thread while hidden so reopening is
 	// instant; after a long idle spell they are released (m_cooled) and rebuilt on the next show.
 	bool m_keepWarm = true;
+	bool m_coolable = true;
 	bool m_cooled = false;
 	QTimer* m_coolTimer = nullptr;
 	QString m_layerNs;
