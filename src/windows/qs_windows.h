@@ -565,9 +565,11 @@ signals:
 	void maskChanged();
 protected:
 	bool event(QEvent* ev) override;
+	void exposeEvent(QExposeEvent* ev) override;
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:
+	bool neverPaints() const;
 	void applyWin32PanelFlags(bool activateIfFocusable = false);
 	void registerAppBarIfNeeded(const QRect& r);
 	void unregisterAppBar();

@@ -371,7 +371,8 @@ private:
 		std::memset(&d->ov, 0, sizeof(d->ov));
 		const BOOL ok = ReadDirectoryChangesW(
 			d->handle, d->buf, sizeof(d->buf), FALSE,
-			FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_CREATION,
+			FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE
+				| FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_ATTRIBUTES,
 			nullptr, &d->ov, nullptr);
 		d->pending = (ok != FALSE);
 		return d->pending;
@@ -3540,6 +3541,16 @@ void CALLBACK sysDesktopSwitchProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG,
 	if (event == EVENT_SYSTEM_DESKTOPSWITCH && g_sysEvents) g_sysEvents->onDesktopSwitch();
 }
 
+// Callback-style power notifications (Windows 8+). Declared here rather than taken from the SDK so the
+// layout is explicit and the file does not depend on which header a given SDK puts them in.
+#ifndef DEVICE_NOTIFY_CALLBACK
+#define DEVICE_NOTIFY_CALLBACK 2
+#endif
+struct QsPowerNotifySubscription {
+	ULONG (CALLBACK* callback)(PVOID context, ULONG type, PVOID setting);
+	PVOID context;
+};
+
 // Power callbacks come straight from the kernel power manager on a system thread (they are not window
 // messages, so other processes cannot forge them). Hop to the GUI thread before touching anything.
 ULONG CALLBACK sysPowerSettingProc(PVOID, ULONG type, PVOID setting) {
@@ -3604,7 +3615,7 @@ SysEvents::SysEvents(QObject* parent) : QObject(parent) {
 	                                 sysDesktopSwitchProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 	m_desktopHook = (m_winEventHook != nullptr);
 
-	static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS powerParams{ sysPowerSettingProc, nullptr };
+	static QsPowerNotifySubscription powerParams{ sysPowerSettingProc, nullptr };
 	const GUID* settings[3] = { &kGuidConsoleDisplayState, &kGuidAcDcPowerSource, &kGuidBatteryPctRemaining };
 	for (int i = 0; i < 3; ++i) {
 		HPOWERNOTIFY h = nullptr;
@@ -3612,7 +3623,7 @@ SysEvents::SysEvents(QObject* parent) : QObject(parent) {
 			m_powerHandles[i] = h;
 		}
 	}
-	static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS resumeParams{ sysSuspendResumeProc, nullptr };
+	static QsPowerNotifySubscription resumeParams{ sysSuspendResumeProc, nullptr };
 	m_suspendHandle = RegisterSuspendResumeNotification(&resumeParams, DEVICE_NOTIFY_CALLBACK);
 #endif
 
@@ -4690,7 +4701,7 @@ void ScreencopyView::onWindowVisibleChanged() {
 			emit hasContentChanged();
 		}
 	} else {
-		QTimer::singleShot(20, this, &ScreencopyView::captureFrame);
+		QTimer::singleShot(25, this, &ScreencopyView::captureFrame);
 		updateCaptureTimer();
 	}
 }
@@ -4702,7 +4713,7 @@ void ScreencopyView::itemChange(ItemChange change, const ItemChangeData& value) 
 		if (value.window) {
 			m_winVisConn = connect(value.window, &QWindow::visibleChanged, this, &ScreencopyView::onWindowVisibleChanged);
 			if (isCaptureEligible()) {
-				QTimer::singleShot(20, this, &ScreencopyView::captureFrame);
+				QTimer::singleShot(25, this, &ScreencopyView::captureFrame);
 				updateCaptureTimer();
 			}
 		} else {
@@ -5087,6 +5098,20 @@ bool PanelWindow::event(QEvent* ev) {
 	return QQuickWindow::event(ev);
 }
 
+// DesktopMenu's bottom layer and PopupDismiss's backdrop are 1x1, click-through and never draw a pixel
+// (see syncGeometry()). They exist for QML logic only (anchors, visibility, focus-grab lists).
+bool PanelWindow::neverPaints() const {
+	return m_layerNs == QStringLiteral("obuntu-desktop") || m_layerNs == QStringLiteral("obuntu-panel-backdrop");
+}
+
+void PanelWindow::exposeEvent(QExposeEvent* ev) {
+	// Qt Quick starts a render thread and creates a D3D11 device + swapchain for a window the first time
+	// it is exposed. A window that never paints needs none of that: never tell the scene graph about it.
+	// (The desktop layer is visible for the whole session, so this was one idle device + thread per monitor.)
+	if (neverPaints()) return;
+	QQuickWindow::exposeEvent(ev);
+}
+
 void PanelWindow::showEvent(QShowEvent* ev) {
 	if (m_coolTimer) m_coolTimer->stop();
 	if (m_cooled) {
@@ -5144,6 +5169,8 @@ void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
 	} else {
 		ex &= ~WS_EX_TOPMOST;
 	}
+	// Never painted (see exposeEvent()): make the single pixel fully transparent so it can never show.
+	if (isBackdrop) ex |= WS_EX_LAYERED;
 	if (clickThrough) {
 		ex |= WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
 	} else {
@@ -5152,6 +5179,7 @@ void PanelWindow::applyWin32PanelFlags(bool activateIfFocusable) {
 		else ex &= ~WS_EX_NOACTIVATE;
 	}
 	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+	if (isBackdrop) SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 	UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
 	if (!activateIfFocusable || !m_focusable || clickThrough) swpFlags |= SWP_NOACTIVATE;
 	HWND insertAfter = (!m_aboveWindows || isBackdrop) ? HWND_BOTTOM : HWND_TOPMOST;
@@ -7572,8 +7600,8 @@ void HyprlandSingleton::onWmPushSignal() {
 	if (since >= gap) {
 		pollWm(PollPush);
 	} else {
-		// >= 20 ms keeps Qt off the 1 ms multimedia timer it uses for shorter intervals.
-		m_coalesce.start(static_cast<int>(qMax<qint64>(20, gap - since)));
+		// > 20 ms keeps Qt off the 1 ms multimedia timer it uses for anything shorter.
+		m_coalesce.start(static_cast<int>(qMax<qint64>(25, gap - since)));
 	}
 }
 
@@ -7629,7 +7657,7 @@ void HyprlandSingleton::onPollFinished(const QByteArray& raw, int reasons) {
 		if ((pending & PollExplicit) || since >= 30) {
 			pollWm(pending);
 		} else if (!m_coalesce.isActive()) {
-			m_coalesce.start(static_cast<int>(qMax<qint64>(20, 30 - since)));
+			m_coalesce.start(static_cast<int>(qMax<qint64>(25, 30 - since)));
 		}
 	}
 }
