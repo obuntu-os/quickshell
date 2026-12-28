@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -64,6 +65,27 @@ int main(int argc, char* argv[]) {
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
 	app.setApplicationVersion(QStringLiteral(QUICKSHELL_WIN_VERSION));
+
+	// Load bundled Obuntu fonts (SymbolsNerdFontMono-Regular.ttf, etc.) directly into Qt's
+	// font database so Nerd Font glyphs render crisply on clean PCs even before a reboot.
+	{
+		const QString appDir = QCoreApplication::applicationDirPath();
+		const QStringList fontDirs = {
+			QDir::cleanPath(appDir + QStringLiteral("/../fonts")),
+			QDir::cleanPath(appDir + QStringLiteral("/fonts")),
+			qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("\\Obuntu\\fonts"),
+		};
+		for (const QString& dirPath : fontDirs) {
+			QDir fdir(dirPath);
+			if (!fdir.exists()) continue;
+			const QStringList files = fdir.entryList(
+				{ QStringLiteral("*.ttf"), QStringLiteral("*.otf") },
+				QDir::Files | QDir::Readable);
+			for (const QString& fn : files) {
+				QFontDatabase::addApplicationFont(fdir.absoluteFilePath(fn));
+			}
+		}
+	}
 	// Explicit Obuntu Nerd Font + UI font fallback chain so TopBar/Dock/Panel icons match Obuntu Linux 1:1
 	QFont::insertSubstitutions(QStringLiteral("JetBrains Mono"), {
 		QStringLiteral("JetBrainsMono Nerd Font Mono"),
@@ -73,6 +95,21 @@ int main(int argc, char* argv[]) {
 	});
 	QFont::insertSubstitutions(QStringLiteral("Inter"), {
 		QStringLiteral("Segoe UI"),
+		QStringLiteral("Symbols Nerd Font Mono"),
+		QStringLiteral("Segoe UI Symbol"),
+	});
+	QFont::insertSubstitutions(QStringLiteral("Segoe UI"), {
+		QStringLiteral("Symbols Nerd Font Mono"),
+		QStringLiteral("Segoe UI Symbol"),
+	});
+	QFont::insertSubstitutions(QStringLiteral("Archivo"), {
+		QStringLiteral("Inter"),
+		QStringLiteral("Segoe UI"),
+		QStringLiteral("Symbols Nerd Font Mono"),
+		QStringLiteral("Segoe UI Symbol"),
+	});
+	QFont::insertSubstitutions(QStringLiteral("JetBrainsMono Nerd Font"), {
+		QStringLiteral("JetBrains Mono"),
 		QStringLiteral("Symbols Nerd Font Mono"),
 		QStringLiteral("Segoe UI Symbol"),
 	});
