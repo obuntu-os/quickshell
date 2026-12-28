@@ -43,6 +43,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <knownfolders.h>
 #include <dwmapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
@@ -4062,8 +4063,9 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 		}
 	}
 
-	QString nativePath = QDir::toNativeSeparators(targetPath);
-	if (!QFileInfo::exists(nativePath)) return {};
+	const bool isShellUri = targetPath.startsWith(QStringLiteral("shell:"), Qt::CaseInsensitive);
+	QString nativePath = isShellUri ? targetPath : QDir::toNativeSeparators(targetPath);
+	if (!isShellUri && !QFileInfo::exists(nativePath)) return {};
 
 	// Direct raster image file
 	const QString low = nativePath.toLower();
@@ -7485,7 +7487,11 @@ QString QuickshellSingleton::iconPath(const QString& name, const QVariant& fallb
 	}
 
 	auto toIconUrl = [](const QString& filePath) -> QString {
-		if (filePath.isEmpty() || !QFileInfo::exists(filePath)) return {};
+		if (filePath.isEmpty()) return {};
+		if (filePath.startsWith(QStringLiteral("shell:"), Qt::CaseInsensitive)) {
+			return QStringLiteral("image://winicon/") + QString::fromUtf8(QUrl::toPercentEncoding(filePath));
+		}
+		if (!QFileInfo::exists(filePath)) return {};
 		const QString low = filePath.toLower();
 		if (low.endsWith(QStringLiteral(".png")) || low.endsWith(QStringLiteral(".svg"))
 		    || low.endsWith(QStringLiteral(".jpg")) || low.endsWith(QStringLiteral(".jpeg"))
@@ -8389,6 +8395,71 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 			addEntry(id, name, path, { cat }, startupCls, fi.dir().dirName(), path);
 		}
 	}
+
+#ifdef _WIN32
+	// Enumerate Windows 11 MSIX / Store / UWP apps natively via FOLDERID_AppsFolder (zero PowerShell!)
+	// so Calculator, Notepad, Paint, Photos, Snipping Tool, Clock, WhatsApp, Store apps, etc.
+	// appear cleanly in Super+Space & App Center with crisp native Windows icons.
+	{
+		QSet<QString> seenNames;
+		for (auto* e : m_entries) seenNames.insert(e->name().trimmed().toLower());
+
+		HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+		const bool needUninit = SUCCEEDED(hrCom);
+		IShellItem* appsFolder = nullptr;
+		if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&appsFolder))) && appsFolder) {
+			IEnumShellItems* enumItems = nullptr;
+			if (SUCCEEDED(appsFolder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumItems))) && enumItems) {
+				IShellItem* item = nullptr;
+				ULONG fetched = 0;
+				while (enumItems->Next(1, &item, &fetched) == S_OK && fetched == 1 && m_entries.size() < 320) {
+					PWSTR wName = nullptr;
+					PWSTR wParse = nullptr;
+					if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &wName)) && wName) {
+						const QString name = QString::fromWCharArray(wName).trimmed();
+						CoTaskMemFree(wName);
+						const QString low = name.toLower();
+						if (!name.isEmpty() && !seenNames.contains(low)
+						    && !low.contains(QStringLiteral("uninstall"))
+						    && !low.contains(QStringLiteral("readme"))
+						    && !low.contains(QStringLiteral("help"))
+						    && !low.contains(QStringLiteral("website"))
+						    && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &wParse)) && wParse) {
+							const QString parse = QString::fromWCharArray(wParse).trimmed();
+							CoTaskMemFree(wParse);
+							// Focus on MSIX / UWP AUMIDs (contain '!') or real launch targets not already in Start Menu
+							if (!parse.isEmpty() && parse.contains(QLatin1Char('!'))) {
+								const QString shellUri = QStringLiteral("shell:AppsFolder\\") + parse;
+								QString cat = QStringLiteral("Utility");
+								if (low.contains(QStringLiteral("terminal")) || low.contains(QStringLiteral("code")) || low.contains(QStringLiteral("powershell")) || low.contains(QStringLiteral("studio")) || low.contains(QStringLiteral("git")))
+									cat = QStringLiteral("Development");
+								else if (low.contains(QStringLiteral("edge")) || low.contains(QStringLiteral("mail")) || low.contains(QStringLiteral("whatsapp")) || low.contains(QStringLiteral("teams")) || low.contains(QStringLiteral("discord")) || low.contains(QStringLiteral("telegram")))
+									cat = QStringLiteral("Network");
+								else if (low.contains(QStringLiteral("photo")) || low.contains(QStringLiteral("paint")) || low.contains(QStringLiteral("snip")) || low.contains(QStringLiteral("camera")) || low.contains(QStringLiteral("media")) || low.contains(QStringLiteral("spotify")) || low.contains(QStringLiteral("clipchamp")))
+									cat = QStringLiteral("AudioVideo");
+								else if (low.contains(QStringLiteral("xbox")) || low.contains(QStringLiteral("game")))
+									cat = QStringLiteral("Game");
+								else if (low.contains(QStringLiteral("setting")) || low.contains(QStringLiteral("store")) || low.contains(QStringLiteral("security")) || low.contains(QStringLiteral("clock")) || low.contains(QStringLiteral("calc")))
+									cat = QStringLiteral("System");
+
+								QString id = QStringLiteral("msix-") + low;
+								id.replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
+								seenNames.insert(low);
+								addEntry(id, name, shellUri, { cat }, id, QStringLiteral("Windows App"), shellUri);
+							}
+						} else if (wParse) {
+							CoTaskMemFree(wParse);
+						}
+					}
+					item->Release();
+				}
+				enumItems->Release();
+			}
+			appsFolder->Release();
+		}
+		if (needUninit) CoUninitialize();
+	}
+#endif
 	m_apps->setValues(vals);
 
 #ifdef _WIN32
