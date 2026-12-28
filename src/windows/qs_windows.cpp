@@ -87,6 +87,12 @@ SysEvents* g_sysEvents = nullptr;
 bool userPresentNow() {
 	return g_sysEvents ? g_sysEvents->userPresent() : true;
 }
+
+// Every live PanelWindow, and a debounced "re-place them all" used whenever the monitor layout may have
+// changed. Screen wrappers and Variants instances now survive such a change, so nothing else would move
+// a surviving bar when its monitor's origin, size or scale changes.
+QList<PanelWindow*> g_allPanels;
+void schedulePanelResync();
 DesktopEntriesSingleton* g_desktopEntriesInstance = nullptr;
 QMutex g_iconCacheMutex;
 QHash<QString, QImage> g_iconCache;
@@ -2449,18 +2455,74 @@ quint64 fileTimeToU64(const FILETIME& ft) {
 	return (static_cast<quint64>(ft.dwHighDateTime) << 32) | static_cast<quint64>(ft.dwLowDateTime);
 }
 
+// A session-lock notification just arrived: count as locked at once and for a few seconds while the
+// desktop switch and the session flag catch up (fail closed). Read by isWindowsSessionLocked() itself,
+// so the privacy gates (ScreencopyView, the hyprlock probe) honour it too. GUI thread only.
+qint64 g_lockHintUntilMs = 0;
+// Short cache of the Terminal Services answer (it is an RPC; ScreencopyView asks per frame).
+// -2 = not cached. Dropped at once by any lock-related notification (invalidateLockCache()).
+int g_wtsLockCache = -2;
+qint64 g_wtsLockCacheMs = 0;
+
+void invalidateLockCache() {
+	g_wtsLockCache = -2;
+}
+
+#ifndef WTS_SESSIONSTATE_LOCK
+#define WTS_SESSIONSTATE_UNKNOWN 0xFFFFFFFF
+#define WTS_SESSIONSTATE_LOCK 0x00000000
+#define WTS_SESSIONSTATE_UNLOCK 0x00000001
+#endif
+
+// 1 = Terminal Services says this session is locked, 0 = unlocked, -1 = unknown / the call failed.
+// (The LOCK/UNLOCK values are documented as swapped on Windows 7 / Server 2008 R2 only. This binary
+// cannot load there: Qt 6.8 needs Windows 10 1809 or later.)
+int queryWtsSessionLocked() {
+	const qint64 now = monoMs();
+	if (g_wtsLockCache != -2 && (now - g_wtsLockCacheMs) < 250) return g_wtsLockCache;
+	int result = -1;
+	LPWSTR buf = nullptr;
+	DWORD bytes = 0;
+	if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &buf, &bytes) && buf) {
+		if (bytes >= sizeof(WTSINFOEXW)) {
+			const auto* info = reinterpret_cast<const WTSINFOEXW*>(buf);
+			if (info->Level == 1) {
+				const DWORD flags = static_cast<DWORD>(info->Data.WTSInfoExLevel1.SessionFlags);
+				if (flags == WTS_SESSIONSTATE_LOCK) result = 1;
+				else if (flags == WTS_SESSIONSTATE_UNLOCK) result = 0;
+			}
+		}
+		WTSFreeMemory(buf);
+	}
+	g_wtsLockCache = result;
+	g_wtsLockCacheMs = now;
+	return result;
+}
+
+// The single answer to "is this session locked?", used by SysEvents and directly at the privacy gates.
+// Locked if ANY of these says so; "unlocked" needs all of them to agree, and a failed query never counts
+// as evidence of being unlocked:
+//   1. a lock notification arrived within the last few seconds
+//   2. the input desktop is not "Default" (lock screen on Winlogon, UAC secure desktop, Ctrl+Alt+Del),
+//      cannot be opened, or cannot be named
+//   3. Terminal Services reports the session as locked (covers a lock screen shown on the Default desktop)
 bool isWindowsSessionLocked() {
+	if (g_lockHintUntilMs > 0) {
+		if (monoMs() < g_lockHintUntilMs) return true;
+		g_lockHintUntilMs = 0;
+	}
 	HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_SWITCHDESKTOP);
 	if (!desk) return true;
 	wchar_t name[64] = {};
 	DWORD needed = 0;
-	bool locked = false;
+	bool locked = true; // not being able to name the desktop is not evidence of being unlocked
 	if (GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed)) {
 		const QString dname = QString::fromWCharArray(name).toLower();
 		locked = (dname != QStringLiteral("default"));
 	}
 	CloseDesktop(desk);
-	return locked;
+	if (locked) return true;
+	return queryWtsSessionLocked() == 1;
 }
 
 // ============================================================================
@@ -3542,6 +3604,8 @@ namespace {
 
 // Defined by hand (no INITGUID) like the other GUIDs in this file.
 const GUID kGuidConsoleDisplayState = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+// The display of THIS session (a Remote Desktop session has one of its own; the console's is irrelevant to it).
+const GUID kGuidSessionDisplayStatus = { 0x2b84c20e, 0xad23, 0x4ddf, { 0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5 } };
 const GUID kGuidAcDcPowerSource     = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
 const GUID kGuidBatteryPctRemaining = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } };
 
@@ -3589,6 +3653,7 @@ ULONG CALLBACK sysPowerSettingProc(PVOID, ULONG type, PVOID setting) {
 	if (IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState)) which = 0;
 	else if (IsEqualGUID(ps->PowerSetting, kGuidAcDcPowerSource)) which = 1;
 	else if (IsEqualGUID(ps->PowerSetting, kGuidBatteryPctRemaining)) which = 2;
+	else if (IsEqualGUID(ps->PowerSetting, kGuidSessionDisplayStatus)) which = 3;
 	if (which < 0) return 0;
 	if (auto* app = QCoreApplication::instance()) {
 		const quint32 v = static_cast<quint32>(value);
@@ -3642,8 +3707,9 @@ SysEvents::SysEvents(QObject* parent) : QObject(parent) {
 	m_desktopHook = (m_winEventHook != nullptr);
 
 	static QsPowerNotifySubscription powerParams{ sysPowerSettingProc, nullptr };
-	const GUID* settings[3] = { &kGuidConsoleDisplayState, &kGuidAcDcPowerSource, &kGuidBatteryPctRemaining };
-	for (int i = 0; i < 3; ++i) {
+	const GUID* settings[4] = { &kGuidConsoleDisplayState, &kGuidAcDcPowerSource, &kGuidBatteryPctRemaining,
+	                            &kGuidSessionDisplayStatus };
+	for (int i = 0; i < 4; ++i) {
 		HPOWERNOTIFY h = nullptr;
 		if (PowerSettingRegisterNotification(settings[i], DEVICE_NOTIFY_CALLBACK, &powerParams, &h) == ERROR_SUCCESS) {
 			m_powerHandles[i] = h;
@@ -3658,6 +3724,7 @@ SysEvents::SysEvents(QObject* parent) : QObject(parent) {
 	m_heartbeat.setInterval(kHeartbeatMs);
 	connect(&m_heartbeat, &QTimer::timeout, this, [this]() {
 		if (!m_wtsRegistered) tryRegisterSessionNotifications();
+		invalidateLockCache();
 		recheckLock();
 		emit heartbeat();
 	});
@@ -3670,13 +3737,23 @@ SysEvents::SysEvents(QObject* parent) : QObject(parent) {
 	connect(&m_lockFallback, &QTimer::timeout, this, [this]() { recheckLock(); });
 	if (!(m_wtsRegistered && m_desktopHook)) m_lockFallback.start();
 
-	// After a hint the input desktop may take a moment to switch: look again at 0.25 s, 1 s and 3.1 s.
+	// After a hint the desktop switch and the session flag may take a moment to follow: look again at
+	// 0.25 s, 1 s and 3.1 s, then every 2 s for up to 20 s more while still locked, so an unlock whose
+	// flag lags is picked up promptly instead of at the next heartbeat.
 	m_settle.setSingleShot(true);
 	connect(&m_settle, &QTimer::timeout, this, [this]() {
+		invalidateLockCache();
 		recheckLock();
 		static const int kNext[] = { 750, 2100 };
-		if (m_settleStep < 2) m_settle.start(kNext[m_settleStep++]);
+		if (m_settleStep < 2) {
+			m_settle.start(kNext[m_settleStep++]);
+		} else if (m_locked && m_settleStep < 12) {
+			++m_settleStep;
+			m_settle.start(2000);
+		}
 	});
+	// Started while locked (a respawn behind the lock screen, or the flag still set during logon).
+	if (m_locked) QTimer::singleShot(0, this, [this]() { settleLockRechecks(); });
 
 	m_workAreaDebounce.setSingleShot(true);
 	m_workAreaDebounce.setInterval(250);
@@ -3736,19 +3813,27 @@ void SysEvents::tryRegisterSessionNotifications() {
 void SysEvents::recheckLock() {
 	bool locked = false;
 #ifdef _WIN32
-	// The one source of truth, identical to the old poll and to the direct checks at the privacy gates.
+	// The one source of truth, shared with the direct checks at the privacy gates (lock hint included).
 	locked = isWindowsSessionLocked();
 #endif
-	// A lock hint counts at once and for a few seconds while the desktop switch lands (fail closed).
-	// An unlock is only ever believed from the direct check above.
-	if (!locked && m_lockHintUntilMs > 0) {
-		if (monoMs() < m_lockHintUntilMs) locked = true;
-		else m_lockHintUntilMs = 0;
-	}
-	setPresenceInputs(locked, m_displayOn);
+	setPresenceInputs(locked, effectiveDisplayOn());
+}
+
+// This session's own display state when Windows reports it; otherwise the physical console's, but only
+// while this session IS on the console. A Remote Desktop session is never "display off" because the
+// machine's own panel is dark.
+bool SysEvents::effectiveDisplayOn() const {
+#ifdef _WIN32
+	if (m_sessionDisplay >= 0) return m_sessionDisplay != 0;
+	if (GetSystemMetrics(SM_REMOTESESSION) != 0) return true;
+	DWORD mySession = 0;
+	if (ProcessIdToSessionId(GetCurrentProcessId(), &mySession) && WTSGetActiveConsoleSessionId() != mySession) return true;
+#endif
+	return m_consoleDisplayOn;
 }
 
 void SysEvents::settleLockRechecks() {
+	invalidateLockCache();
 	recheckLock();
 	m_settleStep = 0;
 	m_settle.start(250);
@@ -3768,9 +3853,11 @@ void SysEvents::setPresenceInputs(bool locked, bool displayOn) {
 void SysEvents::onNativeMessage(quint32 msg, quint64 wParam) {
 #ifdef _WIN32
 	if (msg == WM_WTSSESSION_CHANGE) {
-		if (wParam == WTS_SESSION_LOCK) m_lockHintUntilMs = monoMs() + 3000;
-		else m_lockHintUntilMs = 0;
-		settleLockRechecks();
+		// A forged LOCK only makes us lock for 3 s; anything else merely drops the hint, and the real
+		// queries in isWindowsSessionLocked() still have to agree before we call the session unlocked.
+		if (wParam == WTS_SESSION_LOCK) g_lockHintUntilMs = monoMs() + 3000;
+		else g_lockHintUntilMs = 0;
+		settleLockRechecks(); // also re-evaluates the display state (console <-> remote connect)
 	} else if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wParam == SPI_SETWORKAREA)) {
 		if (!m_workAreaDebounce.isActive()) m_workAreaDebounce.start();
 	}
@@ -3785,9 +3872,12 @@ void SysEvents::onDesktopSwitch() {
 }
 
 void SysEvents::onPowerSetting(int which, quint32 value) {
+	// Display values: 0 = off, 1 = on, 2 = dimmed (still visible)
 	if (which == 0) {
-		// 0 = off, 1 = on, 2 = dimmed (still visible)
-		setPresenceInputs(m_locked, value != 0);
+		m_consoleDisplayOn = (value != 0);
+		settleLockRechecks();
+	} else if (which == 3) {
+		m_sessionDisplay = (value != 0) ? 1 : 0;
 		settleLockRechecks();
 	} else {
 		emit powerStatusChanged();
@@ -4083,7 +4173,12 @@ void QsRegion::connectChangeSignals(QObject* receiver, const char* slot) const {
 QsScreen::QsScreen(QScreen* s, QObject* parent) : QObject(parent), m_screen(s) {
 	if (s) {
 		connect(s, &QScreen::geometryChanged, this, &QsScreen::geometryChanged);
+		// A scale change alters devicePixelRatio (and every bar's pixel size) even when the logical size stays.
+		connect(s, &QScreen::logicalDotsPerInchChanged, this, &QsScreen::geometryChanged);
+		connect(s, &QScreen::physicalDotsPerInchChanged, this, &QsScreen::geometryChanged);
 	}
+	// Origin, size or scale of this monitor changed: every visible panel is re-placed (debounced).
+	connect(this, &QsScreen::geometryChanged, this, []() { schedulePanelResync(); });
 }
 
 // ============================================================================
@@ -4499,8 +4594,7 @@ bool applyOsWorkAreaForMonitor(HMONITOR hMon, bool clampWindows) {
 // The work area used to be re-checked every 15 s for ever. Now it is checked when something that can
 // move it happens: WM_SETTINGCHANGE(SPI_SETWORKAREA) / WM_DISPLAYCHANGE / resume (SysEvents), a monitor
 // being added, removed or resized (Qt), and every WM state change (pollWm). A slow heartbeat check
-// (every 2 minutes, only while someone is at the desk) stays as the net for a program that changes the
-// work area without broadcasting.
+// (every 2 minutes) stays as the net for a program that changes the work area without broadcasting.
 qint64 g_workAreaFixWindowMs = 0;
 int g_workAreaFixCount = 0;
 qint64 g_workAreaHoldUntilMs = 0;
@@ -4518,7 +4612,13 @@ void recheckWorkAreas() {
 	}
 	g_workAreaCheckOwed = false;
 	QSet<HMONITOR> mons;
-	for (const auto& e : g_exclusiveBars) {
+	for (auto& e : g_exclusiveBars) {
+		// HMONITORs do not survive a display change and a bar can end up on another monitor: ask again.
+		if (e.panel && e.panel->handle()) {
+			if (HMONITOR live = MonitorFromWindow(reinterpret_cast<HWND>(e.panel->winId()), MONITOR_DEFAULTTONEAREST)) {
+				e.monitor = live;
+			}
+		}
 		if (e.monitor) mons.insert(e.monitor);
 	}
 	bool fixed = false;
@@ -4543,13 +4643,13 @@ void ensureWorkAreaEventsHooked() {
 	QObject::connect(se, &SysEvents::userPresentChanged, qGuiApp, [](bool present) {
 		if (present) recheckWorkAreas();
 	});
+	// Deliberately not tied to "user present": if that state were ever wrong the net must still work.
 	QObject::connect(se, &SysEvents::heartbeat, qGuiApp, []() {
-		if (g_exclusiveBars.isEmpty() || !userPresentNow()) return;
+		if (g_exclusiveBars.isEmpty()) return;
 		if (g_workAreaCheckOwed || (++g_workAreaBeat % 8) == 0) recheckWorkAreas();
 	});
-	QObject::connect(qGuiApp, &QGuiApplication::screenAdded, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
-	QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
-	QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, qGuiApp, [](QScreen*) { recheckWorkAreas(); });
+	// Monitor added / removed / primary changed: handled by schedulePanelResync(), which re-places the
+	// bars first and then calls recheckWorkAreas().
 }
 
 // Idle spell after which a hidden window gives back its D3D11 device, scene graph and render thread.
@@ -4702,6 +4802,7 @@ bool ScreencopyView::isCaptureEligible() const {
 void ScreencopyView::setCaptureSource(const QVariant& s) {
 	if (m_src == s) return;
 	m_src = s;
+	m_srcObj = s.value<QObject*>();
 	emit captureSourceChanged();
 	if (isCaptureEligible()) {
 		QTimer::singleShot(0, this, &ScreencopyView::captureFrame);
@@ -4763,13 +4864,26 @@ void ScreencopyView::updateCaptureTimer() {
 void ScreencopyView::captureFrame() {
 #ifdef _WIN32
 	if (!isCaptureEligible()) return;
-	auto* top = qobject_cast<HyprToplevel*>(m_src.value<QObject*>());
+	// m_srcObj is a QPointer: toplevels are long-lived objects now, deleted only when their window closes.
+	auto* top = qobject_cast<HyprToplevel*>(m_srcObj.data());
 	if (!top) return;
 	bool ok = false;
 	const qulonglong rawH = top->address().toULongLong(&ok, 16);
 	if (!ok || !rawH) return;
 	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(rawH));
 	if (!IsWindow(hwnd) || IsIconic(hwnd)) return;
+	// Privacy: QML blurs a preview when the window's TITLE looks sensitive (Dock.isSensitive, Expose), and
+	// a background window's cached title can be up to 15 s old. Read the live title before every frame.
+	// If it changed, the toplevel is updated in place, which re-evaluates those bindings synchronously
+	// (blur on / off, or this view losing its source) BEFORE any pixel of the new content is shown.
+	// Then re-check everything, because those bindings may have changed or destroyed this view.
+	{
+		QPointer<ScreencopyView> self(this);
+		if (top->syncLiveTitle()) {
+			if (!self) return;
+			if (m_srcObj.data() != top || !isCaptureEligible()) return;
+		}
+	}
 	// Privacy & security: never capture live window thumbnails while session is locked or
 	// when an application opted into WDA_MONITOR / WDA_EXCLUDEFROMCAPTURE (password managers, DRM, banking).
 	if (isWindowsSessionLocked()) {
@@ -4934,11 +5048,56 @@ PanelWindow::PanelWindow(QWindow* parent)
 	setPersistentGraphics(true);
 	connect(m_anchors, &QsAnchors::changed, this, &PanelWindow::syncGeometry);
 	connect(m_margins, &QsMargins::changed, this, &PanelWindow::syncGeometry);
+	g_allPanels.append(this);
+	static bool screenHooks = false;
+	if (!screenHooks && qGuiApp) {
+		screenHooks = true;
+		// A monitor was added / removed or the primary changed: panels that survive (their screen wrapper is
+		// kept, see QuickshellSingleton::refreshScreens()) may now sit at a stale origin or on a stale monitor.
+		QObject::connect(qGuiApp, &QGuiApplication::screenAdded, qGuiApp, [](QScreen*) { schedulePanelResync(); });
+		QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, qGuiApp, [](QScreen*) { schedulePanelResync(); });
+		QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, qGuiApp, [](QScreen*) { schedulePanelResync(); });
+	}
 }
 
 PanelWindow::~PanelWindow() {
+	g_allPanels.removeAll(this);
 	unregisterAppBar();
 }
+
+namespace {
+
+// Windows applies a display change in several steps and Qt reports them one by one, so wait for the
+// burst to end, re-place every visible panel (position, size, AppBar, work-area reservation and the
+// HMONITOR it belongs to are all recomputed by syncGeometry()), then do it once more a little later.
+void schedulePanelResync() {
+	static QTimer* timer = nullptr;
+	static int pass = 0;
+	if (!qGuiApp) return;
+	if (!timer) {
+		timer = new QTimer(qGuiApp);
+		timer->setSingleShot(true);
+		QObject::connect(timer, &QTimer::timeout, qGuiApp, []() {
+			const QList<PanelWindow*> panels = g_allPanels;
+			for (PanelWindow* p : panels) {
+				if (g_allPanels.contains(p) && p->isVisible()) p->syncGeometry();
+			}
+#ifdef _WIN32
+			recheckWorkAreas();
+#endif
+			if (pass == 0) {
+				pass = 1;
+				timer->start(600);
+			} else {
+				pass = 0;
+			}
+		});
+	}
+	pass = 0;
+	timer->start(80);
+}
+
+} // namespace
 
 QQmlListProperty<QObject> PanelWindow::data() {
 	return QQmlListProperty<QObject>(this, &m_nonVisual, &appendWindowChild, &countObjects, &atObject, &clearObjects);
@@ -5142,6 +5301,7 @@ void PanelWindow::exposeEvent(QExposeEvent* ev) {
 }
 
 void PanelWindow::showEvent(QShowEvent* ev) {
+	if (g_hyprInstance) g_hyprInstance->refreshLiveTitles();
 	if (m_coolTimer) m_coolTimer->stop();
 	if (m_cooled) {
 		// Used again: go back to keeping everything warm between opens.
@@ -5321,16 +5481,12 @@ void PanelWindow::unregisterAppBar() {
 
 void PanelWindow::ensureWorkAreasIntact() {
 #ifdef _WIN32
-	if (g_exclusiveBars.isEmpty()) return;
-	QSet<HMONITOR> mons;
-	for (const auto& e : g_exclusiveBars) {
-		if (e.monitor) mons.insert(e.monitor);
-	}
-	for (HMONITOR hMon : mons) {
-		applyOsWorkAreaForMonitor(hMon, false);
-	}
+	// Called on every WM state change. Goes through recheckWorkAreas() so the hold / back-off applies:
+	// the WM re-tiles on work-area broadcasts, which changes its state, which brings us back here.
+	recheckWorkAreas();
 #endif
 }
+
 
 // ============================================================================
 // FloatingWindow (Native DWM Dark Mode + Rounded Corners + Non-Persistent D3D11)
@@ -5589,6 +5745,7 @@ bool PopupWindow::event(QEvent* ev) {
 }
 
 void PopupWindow::showEvent(QShowEvent* ev) {
+	if (g_hyprInstance) g_hyprInstance->refreshLiveTitles();
 	if (m_coolTimer) m_coolTimer->stop();
 	if (m_cooled) {
 		m_cooled = false;
@@ -5804,7 +5961,7 @@ enum HotBuiltin {
 	HotBarstat,        // TopBar liveProc: CPU / RAM stream
 	HotLockWatch,      // FocusGuard lockWatch
 	HotAiUsageBar,     // TopBar aiLimitsProc, every 15 s
-	HotNotifyDnd,      // NotifyCenter dndProc, every 20 s
+	HotNotifyDnd,      // NotifyCenter dndProc, every 20 s (never deduped: it corrects an optimistic UI state)
 	HotStatusFull,     // TopBar statusProc, every 5 s
 	HotStatusBattery,  // TopBar batMonitorProc, every 15 s while the bar is hidden
 };
@@ -5907,12 +6064,22 @@ bool QsProcess::tryStartHotBuiltin() {
 		static qint64 s_size = -2;
 		static bool s_dnd = false;
 		const CachedFile& cf = FileCache::get().entry(obuntuRootDir() + QStringLiteral("\\state\\notify.json"), true);
-		if (cf.mtimeMs != s_mtime || cf.size != s_size) {
+		if (!cf.exists) {
+			s_mtime = -2;
+			s_dnd = false;
+		} else if (!cf.hasData) {
+			// Present but unreadable right now (being rewritten): keep the last known answer and do not
+			// remember this version as parsed, so the next tick reads it.
+			s_mtime = -2;
+		} else if (cf.mtimeMs != s_mtime || cf.size != s_size) {
 			s_mtime = cf.mtimeMs;
 			s_size = cf.size;
-			s_dnd = cf.exists && QJsonDocument::fromJson(cf.data).object().value(QStringLiteral("dnd")).toBool(false);
+			s_dnd = QJsonDocument::fromJson(cf.data).object().value(QStringLiteral("dnd")).toBool(false);
 		}
-		finishBuiltinDeduped(s_dnd ? QByteArray("on\n") : QByteArray("off\n"));
+		// Always delivered: NotifyCenter.setDnd() sets nc.dnd optimistically before running the command,
+		// and this read is what corrects it when the command failed. Skipping an "unchanged" answer would
+		// leave the bell showing a state that never happened.
+		finishBuiltinImmediate(s_dnd ? QByteArray("on\n") : QByteArray("off\n"));
 		return true;
 	}
 
@@ -6018,6 +6185,7 @@ bool QsProcess::tryStartBuiltinWindowsProc() {
 
 	// 8. Native in-process `hyprctl -j clients` & `hyprctl -j activeworkspace` (MenuOverlay & ExposeOverlay)
 	if (joined.contains(QStringLiteral("hyprctl -j clients"))) {
+		if (g_hyprInstance) g_hyprInstance->refreshLiveTitles();
 		const QByteArray clients = g_hyprInstance ? g_hyprInstance->buildClientsJson() : QByteArray("[]\n");
 		finishBuiltinImmediate(clients);
 		return true;
@@ -7388,6 +7556,24 @@ void HyprToplevel::rebuildIpc() {
 	}
 }
 
+bool HyprToplevel::syncLiveTitle() {
+#ifdef _WIN32
+	bool ok = false;
+	const qulonglong h = m_addr.toULongLong(&ok, 16);
+	if (!ok || !h) return false;
+	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(h));
+	if (!IsWindow(hwnd)) return false;
+	// Same call and the same 256-unit buffer as the WM's get_window_title(), so both always agree.
+	// (For a window of another process this reads the caption Windows keeps; no message is sent to the app.)
+	wchar_t buf[256] = {};
+	const int len = GetWindowTextW(hwnd, buf, 256);
+	const QString live = (len > 0) ? QString::fromWCharArray(buf, len) : QString();
+	return update(live, m_appId, m_focused, m_ws);
+#else
+	return false;
+#endif
+}
+
 bool HyprToplevel::update(const QString& title, const QString& appId, bool focused, HyprWorkspace* ws) {
 	if (title == m_title && appId == m_appId && focused == m_focused && ws == m_ws) return false;
 	m_title = title;
@@ -7476,9 +7662,10 @@ HyprlandSingleton::HyprlandSingleton(QObject* parent)
 		SysEvents* se = SysEvents::instance();
 		connect(se, &SysEvents::heartbeat, this, [this]() {
 			if (!m_pushNotifier) ensurePushEvent();
-			// Push-driven: one safety poll per heartbeat (15 s). It also picks up what the WM does not
-			// signal, such as the titles of background windows. Skipped while nobody is at the desk.
-			if (!m_poll.isActive() && userPresentNow()) pollWm(PollTimer);
+			// One safety poll per heartbeat (15 s) whenever the fast poll is not running. It also picks up
+			// what the WM does not signal, such as the titles of background windows. Not tied to "user
+			// present": if that state were ever wrong, the window list must still keep itself current.
+			if (!m_poll.isActive()) pollWm(PollTimer);
 		});
 		connect(se, &SysEvents::userPresentChanged, this, [this](bool present) {
 			updatePollCadence();
@@ -7535,6 +7722,21 @@ QJsonObject HyprlandSingleton::sendPipeJson(const QByteArray& line) {
 	if (raw.isEmpty()) return {};
 	auto doc = QJsonDocument::fromJson(raw);
 	return doc.isObject() ? doc.object() : QJsonObject{};
+}
+
+// The WM only signals title changes of the focused window; the others are re-fetched every 15 s.
+// QML decides from the title whether a window's preview must be blurred, and shows titles in the dock,
+// previews, Expose and the menu, so whenever a shell surface appears (or asks) they are read live.
+// A few dozen GetWindowTextW calls; at most once per 200 ms.
+void HyprlandSingleton::refreshLiveTitles() {
+	const qint64 now = monoMs();
+	if (now - m_lastLiveTitlesMs < 200) return;
+	m_lastLiveTitlesMs = now;
+	// m_ownedTops only ever holds live objects (applyWmState() drops a toplevel from it before deleting it).
+	const QList<HyprToplevel*> tops = m_ownedTops;
+	for (HyprToplevel* t : tops) {
+		if (t) t->syncLiveTitle();
+	}
 }
 
 QByteArray HyprlandSingleton::buildClientsJson() const {
@@ -7889,7 +8091,10 @@ void HyprlandSingleton::dispatch(const QString& request) {
 }
 
 void HyprlandSingleton::refreshWorkspaces() { pollWm(); }
-void HyprlandSingleton::refreshToplevels() { pollWm(); }
+void HyprlandSingleton::refreshToplevels() {
+	refreshLiveTitles();
+	pollWm();
+}
 
 // ============================================================================
 // DesktopEntriesSingleton (Real Windows Start Menu .lnk + Obuntu Apps)

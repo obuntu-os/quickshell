@@ -120,6 +120,7 @@ private:
 	void tryRegisterSessionNotifications();
 	void unregisterOsCallbacks();
 	void setPresenceInputs(bool locked, bool displayOn);
+	bool effectiveDisplayOn() const;
 	QTimer m_heartbeat;
 	QTimer m_lockFallback;
 	QTimer m_settle;
@@ -129,10 +130,12 @@ private:
 	bool m_displayOn = true;
 	bool m_wtsRegistered = false;
 	bool m_desktopHook = false;
-	qint64 m_lockHintUntilMs = 0;
+	// Raw display inputs: this session's display (-1 = never reported) and the physical console's.
+	int m_sessionDisplay = -1;
+	bool m_consoleDisplayOn = true;
 	void* m_hwnd = nullptr;
 	void* m_winEventHook = nullptr;
-	void* m_powerHandles[3] = { nullptr, nullptr, nullptr };
+	void* m_powerHandles[4] = { nullptr, nullptr, nullptr, nullptr };
 	void* m_suspendHandle = nullptr;
 };
 
@@ -433,6 +436,7 @@ private:
 	void onWindowVisibleChanged();
 	void updateCaptureTimer();
 	QVariant m_src;
+	QPointer<QObject> m_srcObj; // the toplevel behind m_src; cleared by Qt when the window closes
 	QSizeF m_constraintSize;
 	QImage m_frame;
 	QSize m_sourceSize;
@@ -531,7 +535,7 @@ public:
 	explicit PanelWindow(QWindow* parent = nullptr);
 	~PanelWindow() override;
 	QQmlListProperty<QObject> data();
-	QsScreen* qsScreen() const { return m_qsScreen; }
+	QsScreen* qsScreen() const { return m_qsScreen.data(); }
 	void setQsScreen(QsScreen* s);
 	QsAnchors* anchors() const { return m_anchors; }
 	QsMargins* margins() const { return m_margins; }
@@ -573,7 +577,7 @@ private:
 	void applyWin32PanelFlags(bool activateIfFocusable = false);
 	void registerAppBarIfNeeded(const QRect& r);
 	void unregisterAppBar();
-	QsScreen* m_qsScreen = nullptr;
+	QPointer<QsScreen> m_qsScreen; // its monitor can be unplugged while this window is open
 	QsAnchors* m_anchors = nullptr;
 	QsMargins* m_margins = nullptr;
 	QsRegion* m_mask = nullptr;
@@ -605,7 +609,7 @@ class FloatingWindow : public QQuickWindow {
 public:
 	explicit FloatingWindow(QWindow* parent = nullptr);
 	QQmlListProperty<QObject> data();
-	QsScreen* qsScreen() const { return m_qsScreen; }
+	QsScreen* qsScreen() const { return m_qsScreen.data(); }
 	void setQsScreen(QsScreen* s) { m_qsScreen = s; emit qsScreenChanged(); }
 	int implicitWidth() const { return m_implicitWidth; }
 	void setImplicitWidth(int w);
@@ -620,7 +624,7 @@ protected:
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
 private:
-	QsScreen* m_qsScreen = nullptr;
+	QPointer<QsScreen> m_qsScreen; // its monitor can be unplugged while this window is open
 	int m_implicitWidth = 800;
 	int m_implicitHeight = 600;
 	QList<QObject*> m_nonVisual;
@@ -998,6 +1002,8 @@ public:
 	QObject* wayland() { return this; }
 	// Applies a fresh WM snapshot to this (stable) object; emits changed() only when something differs.
 	bool update(const QString& title, const QString& appId, bool focused, HyprWorkspace* ws);
+	// Reads the window's title from Windows right now and applies it if it differs from the cached one.
+	bool syncLiveTitle();
 	Q_INVOKABLE void activate();
 	Q_INVOKABLE void close();
 signals:
@@ -1028,6 +1034,8 @@ public:
 	HyprMonitor* focusedMonitor() const { return m_monitor; }
 	HyprToplevel* activeToplevel() const { return m_activeTop; }
 	QByteArray buildClientsJson() const;
+	// Background-window titles are only re-fetched from the WM every 15 s; bring them up to date now.
+	void refreshLiveTitles();
 	Q_INVOKABLE void dispatch(const QString& request);
 	Q_INVOKABLE void refreshWorkspaces();
 	Q_INVOKABLE void refreshToplevels();
@@ -1074,6 +1082,7 @@ private:
 	qint64 m_fastPollUntilMs = 0;
 	qint64 m_signalWindowStartMs = 0;
 	int m_signalCount = 0;
+	qint64 m_lastLiveTitlesMs = -1000;
 	QString m_structSig;
 };
 
