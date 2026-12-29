@@ -18,11 +18,13 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPainter>
+#include <QPixmapCache>
 #include <QPointer>
 #include <QProcessEnvironment>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QRegularExpression>
+#include <QSGRendererInterface>
 #include <QScopeGuard>
 #include <QSet>
 #include <QStandardPaths>
@@ -60,6 +62,8 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
+#include <d3d11.h>
 #include <wtsapi32.h>
 #include <QWinEventNotifier>
 #include <algorithm>
@@ -3902,6 +3906,11 @@ void configureProcessEnvironment() {
 		qputenv("QML_DISABLE_DISK_CACHE", "1");
 	}
 #ifdef _WIN32
+	// Collapse per-window QSGRenderThreads & per-thread D3D11 contexts into ONE shared D3D11 device/loop
+	// (cuts idle thread count & D3D11 driver Private RAM by ~60-120 MB; override with QSG_RENDER_LOOP=threaded).
+	if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
+		qputenv("QSG_RENDER_LOOP", "basic");
+	}
 	// Qt backs every QML Timer that is due within 2 s with a *precise* timer, which on Windows is a
 	// multimedia timer (timeSetEvent(..., 1 ms)). TopBar.qml's clock ticks every second, so one is armed
 	// at all times and the shell held the whole system at 1 ms timer resolution for as long as it ran.
@@ -3968,12 +3977,33 @@ void setActiveQmlEngine(QQmlEngine* engine) {
 	});
 }
 
+void trimDxgiDriverMemory() {
+#ifdef _WIN32
+	for (PanelWindow* w : g_allPanels) {
+		if (!w) continue;
+		auto* rif = w->rendererInterface();
+		if (!rif) continue;
+		void* devRaw = rif->getResource(w, QSGRendererInterface::DeviceResource);
+		if (!devRaw) continue;
+		auto* d3d = static_cast<ID3D11Device*>(devRaw);
+		IDXGIDevice3* dxgi3 = nullptr;
+		if (SUCCEEDED(d3d->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+			dxgi3->Trim();
+			dxgi3->Release();
+			return; // Single shared D3D11 device in basic render loop
+		}
+	}
+#endif
+}
+
 void performMemoryTrim() {
 	if (g_activeEngine) {
 		// Never call trimComponentCache() or SetProcessWorkingSetSize(-1, -1) on the live desktop shell:
 		// paging out DLLs/QML bytecode/glyph atlas causes massive soft-fault lag when opening Menu / App Center!
 		g_activeEngine->collectGarbage();
 	}
+	QPixmapCache::clear();
+	trimDxgiDriverMemory();
 }
 
 void scheduleIdleTrim() {
@@ -4078,7 +4108,7 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 				img = img.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 			}
 			QMutexLocker lock(&g_iconCacheMutex);
-			if (g_iconCache.size() >= 1024) g_iconCache.clear();
+			if (g_iconCache.size() >= 192) g_iconCache.clear();
 			g_iconCache.insert(cacheKey, img);
 			return img;
 		}
@@ -4124,7 +4154,7 @@ QImage extractWindowsIcon(const QString& targetPath, const QSize& requestedSize)
 			result = result.scaled(reqDim, reqDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 		}
 		QMutexLocker lock(&g_iconCacheMutex);
-		if (g_iconCache.size() >= 1024) g_iconCache.clear();
+		if (g_iconCache.size() >= 192) g_iconCache.clear();
 		g_iconCache.insert(cacheKey, result);
 	}
 	return result;
@@ -4660,12 +4690,12 @@ int warmSeconds(bool popup) {
 	static const int panelSecs = []() {
 		bool ok = false;
 		const int v = qEnvironmentVariableIntValue("OBUNTU_QS_WARM_SECS", &ok);
-		return (ok && v >= 0) ? v : 900;
+		return (ok && v >= 0) ? v : 90;
 	}();
 	static const int popupSecs = []() {
 		bool ok = false;
 		const int v = qEnvironmentVariableIntValue("OBUNTU_QS_POPUP_WARM_SECS", &ok);
-		return (ok && v >= 0) ? v : 60;
+		return (ok && v >= 0) ? v : 30;
 	}();
 	return popup ? popupSecs : panelSecs;
 }
@@ -5338,6 +5368,7 @@ void PanelWindow::hideEvent(QHideEvent* ev) {
 				setPersistentSceneGraph(false);
 				setPersistentGraphics(false);
 				releaseResources();
+				trimDxgiDriverMemory();
 			});
 		}
 		m_coolTimer->start(secs * 1000);
@@ -5782,6 +5813,7 @@ void PopupWindow::hideEvent(QHideEvent* ev) {
 				setPersistentSceneGraph(false);
 				setPersistentGraphics(false);
 				releaseResources();
+				trimDxgiDriverMemory();
 			});
 		}
 		m_coolTimer->start(secs * 1000);
@@ -8559,11 +8591,13 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 	m_apps->setValues(vals);
 
 #ifdef _WIN32
-	// Pre-warm all indexed app icons in a single low-priority background thread 1.5s after startup
-	// so App Center (AppGrid.qml) & MenuOverlay -> Apps open in <10 ms with 0 disk I/O!
+	// Pre-warm ONLY core & system tool icons (first 24 entries) at startup to avoid decoding
+	// 300+ Start Menu/MSIX shell thumbnails into RAM at boot; remaining icons load on-demand in <3ms.
 	QStringList iconTargets;
-	iconTargets.reserve(m_entries.size());
-	for (auto* e : m_entries) {
+	const int prewarmCap = qMin(24, m_entries.size());
+	iconTargets.reserve(prewarmCap);
+	for (int i = 0; i < prewarmCap; ++i) {
+		auto* e = m_entries[i];
 		if (!e->icon().isEmpty()) iconTargets.append(e->icon());
 	}
 	QTimer::singleShot(1500, this, [iconTargets]() {

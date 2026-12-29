@@ -5,6 +5,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QPixmapCache>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -113,8 +114,9 @@ int main(int argc, char* argv[]) {
 		QStringLiteral("Symbols Nerd Font Mono"),
 		QStringLiteral("Segoe UI Symbol"),
 	});
-	// Cap global worker pool to 4 threads (prevents 16+ idle pool threads on multi-core CPUs)
-	QThreadPool::globalInstance()->setMaxThreadCount(4);
+	// Cap global worker pool to 2 threads & Qt pixmap cache to 4 MB for minimal idle RAM/threads
+	QThreadPool::globalInstance()->setMaxThreadCount(2);
+	QPixmapCache::setCacheLimit(4096);
 
 	const QStringList args = app.arguments().mid(1);
 	if (args.contains(QStringLiteral("--version")) || args.contains(QStringLiteral("-V"))) {
