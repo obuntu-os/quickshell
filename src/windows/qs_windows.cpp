@@ -4251,6 +4251,19 @@ bool QsRegion::isEmptyMask() const {
 	return true;
 }
 
+bool QsRegion::containsScenePoint(const QPointF& pt) const {
+	if (m_item != nullptr && m_item->isVisible() && m_item->width() > 0 && m_item->height() > 0) {
+		const QRectF r = m_item->mapRectToScene(QRectF(0.0, 0.0, m_item->width(), m_item->height()));
+		if (r.contains(pt)) return true;
+	}
+	for (QObject* obj : m_regions) {
+		if (auto* child = qobject_cast<QsRegion*>(obj)) {
+			if (child->containsScenePoint(pt)) return true;
+		}
+	}
+	return false;
+}
+
 void QsRegion::connectChangeSignals(QObject* receiver, const char* slot) const {
 	if (!receiver || !slot) return;
 	QObject::connect(this, SIGNAL(itemChanged()), receiver, slot, Qt::UniqueConnection);
@@ -5392,6 +5405,28 @@ void PanelWindow::exposeEvent(QExposeEvent* ev) {
 	// (The desktop layer is visible for the whole session, so this was one idle device + thread per monitor.)
 	if (neverPaints()) return;
 	QQuickWindow::exposeEvent(ev);
+}
+
+bool PanelWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+#ifdef _WIN32
+	if (m_mask != nullptr && !m_mask->isEmptyMask() && message && result) {
+		auto* msg = static_cast<MSG*>(message);
+		if (msg->message == WM_NCHITTEST) {
+			const int sx = static_cast<short>(LOWORD(msg->lParam));
+			const int sy = static_cast<short>(HIWORD(msg->lParam));
+			RECT wr{};
+			if (GetWindowRect(msg->hwnd, &wr)) {
+				const qreal dpr = devicePixelRatio() > 0.0 ? devicePixelRatio() : 1.0;
+				const QPointF scenePt((sx - wr.left) / dpr, (sy - wr.top) / dpr);
+				if (!m_mask->containsScenePoint(scenePt)) {
+					*result = HTTRANSPARENT;
+					return true;
+				}
+			}
+		}
+	}
+#endif
+	return QQuickWindow::nativeEvent(eventType, message, result);
 }
 
 void PanelWindow::showEvent(QShowEvent* ev) {

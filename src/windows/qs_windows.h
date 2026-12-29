@@ -212,6 +212,7 @@ public:
 	void setIntersection(int v) { if (m_intersection != v) { m_intersection = v; emit intersectionChanged(); } }
 	QQmlListProperty<QObject> regions();
 	bool isEmptyMask() const;
+	bool containsScenePoint(const QPointF& pt) const;
 	void connectChangeSignals(QObject* receiver, const char* slot) const;
 signals:
 	void itemChanged();
@@ -569,6 +570,7 @@ signals:
 	void maskChanged();
 protected:
 	bool event(QEvent* ev) override;
+	bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 	void exposeEvent(QExposeEvent* ev) override;
 	void showEvent(QShowEvent* ev) override;
 	void hideEvent(QHideEvent* ev) override;
