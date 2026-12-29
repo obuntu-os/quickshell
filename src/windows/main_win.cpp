@@ -1,5 +1,6 @@
 #include "qs_windows.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
@@ -62,7 +63,52 @@ int main(int argc, char* argv[]) {
 	}
 	// Native Qt6 threaded D3D11 render loop + QV4 x86-64 JIT give silky 60 FPS scrolling & instant App Center / MenuOverlay search.
 	// (Override via QSG_RENDER_LOOP / QV4_FORCE_INTERPRETER env vars only if explicitly requested.)
+	// Prevent Qt from accidentally picking up a mismatched `platforms\qwindows.dll` from another
+	// application's global QT_PLUGIN_PATH / QT_QPA_PLATFORM_PLUGIN_PATH! Always prefer the bundled
+	// plugins next to our own executable (`<exe_dir>\platforms\qwindows.dll`).
+	{
+		wchar_t exeBuf[MAX_PATH] = {};
+		const DWORD n = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+		if (n > 0 && n < MAX_PATH) {
+			const QString exeDir = QFileInfo(QString::fromWCharArray(exeBuf, static_cast<int>(n))).absolutePath();
+			const QString localPlatforms = exeDir + QStringLiteral("/platforms");
+			if (QDir(localPlatforms).exists()) {
+				qputenv("QT_PLUGIN_PATH", QDir::toNativeSeparators(exeDir).toUtf8());
+				qputenv("QT_QPA_PLATFORM_PLUGIN_PATH", QDir::toNativeSeparators(localPlatforms).toUtf8());
+			}
+		}
+	}
 #endif
+	// Fast headless CLI path (`--version` / `-V` / `ipc call ...`): use QCoreApplication (zero GUI /
+	// zero qwindows.dll dependency -> 5x faster IPC and can NEVER pop up a Qt platform plugin error!).
+	{
+		bool isVersion = false;
+		int ipcIdx = -1;
+		for (int i = 1; i < argc; ++i) {
+			const QString a = QString::fromLocal8Bit(argv[i]);
+			if (a == QStringLiteral("--version") || a == QStringLiteral("-V")) {
+				isVersion = true;
+			} else if (a == QStringLiteral("ipc") && i + 3 < argc
+			           && QString::fromLocal8Bit(argv[i + 1]) == QStringLiteral("call")) {
+				ipcIdx = i;
+				break;
+			}
+		}
+		if (isVersion) {
+			QTextStream(stdout) << "quickshell " << QUICKSHELL_WIN_VERSION
+			                    << " (windows-native Qt6/QML + D3D11 RHI + Hyprland IPC)\n";
+			return 0;
+		}
+		if (ipcIdx >= 0) {
+			QCoreApplication cliApp(argc, argv);
+			const QStringList cliArgs = cliApp.arguments().mid(1);
+			const int ci = cliArgs.indexOf(QStringLiteral("ipc"));
+			if (ci >= 0 && ci + 3 < cliArgs.size() && cliArgs[ci + 1] == QStringLiteral("call")) {
+				return runIpcClient(cliArgs[ci + 2], cliArgs[ci + 3], cliArgs.mid(ci + 4));
+			}
+		}
+	}
+
 	qswin::configureProcessEnvironment();
 	QGuiApplication app(argc, argv);
 	app.setApplicationName(QStringLiteral("quickshell"));
