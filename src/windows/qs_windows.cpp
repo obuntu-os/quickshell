@@ -8140,12 +8140,84 @@ static bool isSafeLocalRunAsTarget(const QString& rawTarget) {
 #endif
 }
 
+static bool isSafeSystemToolFile(const QString& fileName, const QString& ext, QString* outFullPath) {
+#ifdef _WIN32
+	const QString t = fileName.trimmed();
+	if (!t.endsWith(ext, Qt::CaseInsensitive) || t.contains(QLatin1Char('\\')) || t.contains(QLatin1Char('/')) || t.contains(QStringLiteral(".."))) {
+		return false;
+	}
+	static const QRegularExpression safeRe(QStringLiteral("^[A-Za-z0-9_.-]+$"));
+	if (!safeRe.match(t).hasMatch()) return false;
+	const QString full = qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32\\") + t;
+	if (!QFileInfo::exists(full)) return false;
+	if (outFullPath) *outFullPath = full;
+	return true;
+#else
+	Q_UNUSED(fileName);
+	Q_UNUSED(ext);
+	Q_UNUSED(outFullPath);
+	return false;
+#endif
+}
+
+static bool supportsWindowsRunAs(const QString& launchTarget) {
+	const QString t = launchTarget.trimmed();
+	if (t.isEmpty()) return false;
+	if (t.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
+	    || t.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)
+	    || t.endsWith(QStringLiteral(".msc"), Qt::CaseInsensitive)
+	    || t.endsWith(QStringLiteral(".cpl"), Qt::CaseInsensitive)) {
+		return true;
+	}
+	if (t.startsWith(QStringLiteral("control.exe "), Qt::CaseInsensitive)) {
+		return true;
+	}
+	if (t.startsWith(QStringLiteral("obuntu-launch terminal"), Qt::CaseInsensitive)
+	    || t.startsWith(QStringLiteral("obuntu-launch files"), Qt::CaseInsensitive)
+	    || t.startsWith(QStringLiteral("obuntu-launch browser"), Qt::CaseInsensitive)
+	    || t.startsWith(QStringLiteral("obuntu-launch monitor"), Qt::CaseInsensitive)
+	    || t.startsWith(QStringLiteral("obuntu-launch ghostty"), Qt::CaseInsensitive)) {
+		return true;
+	}
+	return false;
+}
+
 void DesktopAction::execute() const {
 	if (m_target.isEmpty()) return;
 #ifdef _WIN32
 	if (m_mode == QStringLiteral("runas")) {
-		if (!isSafeLocalRunAsTarget(m_target)) return;
-		const std::wstring wtarget = m_target.toStdWString();
+		const QString t = m_target.trimmed();
+		if (t.startsWith(QStringLiteral("obuntu-launch "), Qt::CaseInsensitive)) {
+			QStringList parts = QProcess::splitCommand(t);
+			if (parts.size() >= 2) {
+				QStringList args = { QStringLiteral("--admin") };
+				args.append(parts.mid(1));
+				QString prog = resolveWindowsCommand(parts.first(), args);
+				startDetachedNoWindow(prog, args);
+			}
+			return;
+		}
+		QString fullTool;
+		if (isSafeSystemToolFile(t, QStringLiteral(".msc"), &fullTool)) {
+			const std::wstring wmmc = (qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32\\mmc.exe")).toStdWString();
+			const std::wstring wargs = (QLatin1Char('"') + fullTool + QLatin1Char('"')).toStdWString();
+			ShellExecuteW(nullptr, L"runas", wmmc.c_str(), wargs.c_str(), nullptr, SW_SHOWNORMAL);
+			return;
+		}
+		if (isSafeSystemToolFile(t, QStringLiteral(".cpl"), &fullTool)) {
+			const std::wstring wctl = (qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32\\control.exe")).toStdWString();
+			const std::wstring wargs = (QLatin1Char('"') + fullTool + QLatin1Char('"')).toStdWString();
+			ShellExecuteW(nullptr, L"runas", wctl.c_str(), wargs.c_str(), nullptr, SW_SHOWNORMAL);
+			return;
+		}
+		if (t.startsWith(QStringLiteral("control.exe "), Qt::CaseInsensitive)) {
+			const std::wstring wctl = (qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32\\control.exe")).toStdWString();
+			const std::wstring wargs = t.mid(12).trimmed().toStdWString();
+			ShellExecuteW(nullptr, L"runas", wctl.c_str(), wargs.empty() ? nullptr : wargs.c_str(), nullptr, SW_SHOWNORMAL);
+			return;
+		}
+		if (!isSafeLocalRunAsTarget(t)) return;
+		const std::wstring wtarget = t.toStdWString();
 		ShellExecuteW(nullptr, L"runas", wtarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 		return;
 	}
@@ -8206,11 +8278,13 @@ DesktopEntry::DesktopEntry(const QString& id, const QString& name, const QString
 			QStringLiteral("new-window"), QStringLiteral("Open in new window"), launchTarget,
 			QStringLiteral("new-window"), icon, this)));
 	}
+	if (supportsWindowsRunAs(launchTarget)) {
+		m_actions.append(QVariant::fromValue(new DesktopAction(
+			QStringLiteral("run-as-admin"), QStringLiteral("Run as administrator"), launchTarget,
+			QStringLiteral("runas"), icon, this)));
+	}
 	if (launchTarget.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
 	    || launchTarget.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)) {
-		m_actions.append(QVariant::fromValue(new DesktopAction(
-			QStringLiteral("run-as-admin"), QStringLiteral("Run as Administrator"), launchTarget,
-			QStringLiteral("runas"), icon, this)));
 		m_actions.append(QVariant::fromValue(new DesktopAction(
 			QStringLiteral("open-location"), QStringLiteral("Open file location"), launchTarget,
 			QStringLiteral("open-location"), icon, this)));
@@ -8289,8 +8363,30 @@ void DesktopEntriesSingleton::scanWindowsApps() {
 	const QString progFiles86 = qEnvironmentVariable("ProgramFiles(x86)");
 	const QString sys32 = qEnvironmentVariable("SystemRoot") + QStringLiteral("\\System32");
 
+	QString termPref;
+	{
+		QFile tf(obuntuRootDir() + QStringLiteral("\\current\\terminal.txt"));
+		if (tf.open(QIODevice::ReadOnly)) termPref = QString::fromUtf8(tf.readAll()).trimmed().toLower();
+	}
+	const bool preferGhostty = (termPref == QStringLiteral("ghostty")
+		|| termPref == QStringLiteral("noctty")
+		|| termPref == QStringLiteral("ghostwin"));
+	const QString ghosttyIcon = firstExisting({
+		obuntuBinDir() + QStringLiteral("\\ghostty.exe"),
+		obuntuBinDir() + QStringLiteral("\\noctty.exe"),
+		localApp + QStringLiteral("\\Programs\\Noctty\\noctty.exe"),
+		localApp + QStringLiteral("\\Noctty\\noctty.exe"),
+		progFiles + QStringLiteral("\\Noctty\\noctty.exe"),
+		progFiles + QStringLiteral("\\Ghostty\\ghostty.exe"),
+		localApp + QStringLiteral("\\Programs\\GhostWin\\ghostwin.exe"),
+		progFiles + QStringLiteral("\\GhostWin\\ghostwin.exe"),
+		localApp + QStringLiteral("\\Microsoft\\WindowsApps\\noctty.exe"),
+		localApp + QStringLiteral("\\Microsoft\\WindowsApps\\ghostty.exe")
+	});
 	const QString termIcon = firstExisting({
+		preferGhostty ? ghosttyIcon : QString(),
 		localApp + QStringLiteral("\\Microsoft\\WindowsApps\\wt.exe"),
+		ghosttyIcon,
 		sys32 + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe"),
 		sys32 + QStringLiteral("\\cmd.exe")
 	});
@@ -9522,6 +9618,96 @@ static bool isWinReparsePoint(const QString& path) {
 #endif
 }
 
+static void applyWindowsQmlMenuEnhancements(const QString& relPath, QByteArray& data) {
+	// Pure Windows-layer runtime mirror enhancements so upstream Obuntu Linux QML stays untouched.
+	const QString rel = QString(relPath).replace(QLatin1Char('\\'), QLatin1Char('/'));
+	const QString shieldGlyph = QString::fromUtf8("\xF3\xB0\x92\x83"); // U+F0483 nf-md-shield_account
+	if (rel.endsWith(QStringLiteral("/AppContextMenu.qml")) || rel == QStringLiteral("AppContextMenu.qml")) {
+		QString s = QString::fromUtf8(data);
+		s.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+		const QString a1 = QStringLiteral("    readonly property var shown: {");
+		if (s.contains(a1) && !s.contains(QStringLiteral("runAsAdminAction"))) {
+			s.replace(a1,
+				QStringLiteral(
+					"    readonly property var runAsAdminAction: {\n"
+					"        const acts = cm.app && cm.app.actions ? cm.app.actions : [];\n"
+					"        for (let i = 0; i < acts.length; i++)\n"
+					"            if (acts[i].id === \"run-as-admin\" || /run[-_ ]?as[-_ ]?admin/i.test(acts[i].id + \" \" + acts[i].name)) return acts[i];\n"
+					"        return null;\n"
+					"    }\n"
+				) + a1);
+		}
+		const QString a2 = QString::fromUtf8("            if (cm.newWindowAction) out.push({ id: \"new\", label: \"Open in new window\", glyph: \"\xF3\xB0\x96\xB2\" });");
+		if (s.contains(a2) && !s.contains(QStringLiteral("id: \"runas\""))) {
+			s.replace(a2, a2 + QStringLiteral("\n            if (cm.runAsAdminAction) out.push({ id: \"runas\", label: \"Run as administrator\", glyph: \"") + shieldGlyph + QStringLiteral("\" });"));
+		}
+		const QString a3 = QStringLiteral("        if (id === \"info\") cm.mode = \"info\";");
+		if (s.contains(a3) && !s.contains(QStringLiteral("id === \"runas\""))) {
+			s.replace(a3,
+				QStringLiteral("        if (id === \"runas\") { if (cm.runAsAdminAction) cm.runAsAdminAction.execute(); cm.close(); }\n        else ")
+				+ a3.trimmed());
+		}
+		data = s.toUtf8();
+	} else if (rel.endsWith(QStringLiteral("/Dock.qml")) || rel == QStringLiteral("Dock.qml")) {
+		QString s = QString::fromUtf8(data);
+		s.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+		// Ensure WindowsTerminal + optional Ghostty/Noctty/GhostWin group cleanly under the Dock Terminal icon
+		const QString termPin = QStringLiteral("appIds: [\"com.mitchellh.ghostty\", \"foot\", \"footclient\", \"obuntu-welcome\"]");
+		if (s.contains(termPin)) {
+			s.replace(termPin, QStringLiteral("appIds: [\"com.mitchellh.ghostty\", \"ghostty\", \"noctty\", \"ghostwin\", \"windowsterminal\", \"wt\", \"foot\", \"footclient\", \"obuntu-welcome\"]"));
+		}
+		const QString dockFnAnchor = QStringLiteral("    function isPinned(app) {");
+		if (s.contains(dockFnAnchor) && !s.contains(QStringLiteral("function runAsAdminAction"))) {
+			s.replace(dockFnAnchor,
+				QStringLiteral(
+					"    function runAsAdminAction(app) {\n"
+					"        if (!app) return null;\n"
+					"        function findAct(ent) {\n"
+					"            const acts = ent && ent.actions ? ent.actions : [];\n"
+					"            for (let i = 0; i < acts.length; i++)\n"
+					"                if (acts[i].id === \"run-as-admin\" || /run[-_ ]?as[-_ ]?admin/i.test(acts[i].id + \" \" + acts[i].name)) return acts[i];\n"
+					"            return null;\n"
+					"        }\n"
+					"        let act = findAct(app.entry);\n"
+					"        if (act) return act;\n"
+					"        const vals = DesktopEntries && DesktopEntries.applications ? DesktopEntries.applications.values : [];\n"
+					"        const cmd = (app.cmd || \"\").trim().toLowerCase();\n"
+					"        const ids = (app.appIds || []).map(x => String(x || \"\").toLowerCase());\n"
+					"        for (let i = 0; i < vals.length; i++) {\n"
+					"            const e = vals[i];\n"
+					"            const ec = (e.command && e.command.length ? String(e.command[0]) : \"\").trim().toLowerCase();\n"
+					"            if (cmd && ec === cmd) { act = findAct(e); if (act) return act; }\n"
+					"            const sc = String(e.startupClass || \"\").toLowerCase();\n"
+					"            const eid = String(e.id || \"\").toLowerCase();\n"
+					"            if ((sc && ids.indexOf(sc) >= 0) || (eid && ids.indexOf(eid) >= 0)) { act = findAct(e); if (act) return act; }\n"
+					"        }\n"
+					"        return null;\n"
+					"    }\n"
+				) + dockFnAnchor);
+		}
+		const QString dockMenuAnchor = QStringLiteral("                    text: menu.wins.length ? \"+ New window\" : \"+ Open\"\n                    onPicked: { const a = dock.menuApp; dock.closeMenu(); if (a) dock.launch(a); }\n                }");
+		if (s.contains(dockMenuAnchor) && !s.contains(QStringLiteral("Run as administrator"))) {
+			s.replace(dockMenuAnchor, dockMenuAnchor + QStringLiteral(
+				"\n                MenuItem {\n"
+				"                    readonly property var adminAct: dock.runAsAdminAction(dock.menuApp)\n"
+				"                    visible: !!adminAct\n"
+				"                    text: \"") + shieldGlyph + QStringLiteral(" Run as administrator\"\n"
+				"                    onPicked: { const act = adminAct; dock.closeMenu(); if (act) act.execute(); }\n"
+				"                }"));
+		}
+		data = s.toUtf8();
+	} else if (rel.endsWith(QStringLiteral("/DesktopMenu.qml")) || rel == QStringLiteral("DesktopMenu.qml")) {
+		QString s = QString::fromUtf8(data);
+		s.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+		const QString deskTerm = QString::fromUtf8("                Item_ { icon: \"\xF3\xB0\x86\x8D\"; text: \"Open terminal\"; hint: \"Super+\xE2\x86\xB5\"; onPicked: desk.run(\"obuntu-launch terminal\") }");
+		if (s.contains(deskTerm) && !s.contains(QStringLiteral("Open terminal (Admin)"))) {
+			s.replace(deskTerm, deskTerm + QStringLiteral(
+				"\n                Item_ { icon: \"") + shieldGlyph + QStringLiteral("\"; text: \"Open terminal (Admin)\"; onPicked: desk.run(\"obuntu-launch --admin terminal\") }"));
+		}
+		data = s.toUtf8();
+	}
+}
+
 QString prepareQsImportMirror(const QString& rootQmlDir) {
 	// Store the QML import mirror inside private `%LOCALAPPDATA%\Obuntu\runtime\qml-<pid>`
 	// instead of shared/predictable `%TEMP%\obuntu-quickshell-imports` (mitigates TOCTOU/junction tampering).
@@ -9577,7 +9763,19 @@ QString prepareQsImportMirror(const QString& rootQmlDir) {
 		const QString dstDir = QFileInfo(dstPath).absolutePath();
 		QDir().mkpath(dstDir);
 		if (isWinReparsePoint(dstDir)) continue;
-		QFile::copy(srcPath, dstPath);
+		if (rel.endsWith(QStringLiteral(".qml"), Qt::CaseInsensitive)) {
+			QFile inF(srcPath);
+			if (inF.open(QIODevice::ReadOnly)) {
+				QByteArray qmlBytes = inF.readAll();
+				applyWindowsQmlMenuEnhancements(rel, qmlBytes);
+				QFile outF(dstPath);
+				if (outF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+					outF.write(qmlBytes);
+				}
+			}
+		} else {
+			QFile::copy(srcPath, dstPath);
+		}
 		dirs.insert(dstDir);
 	}
 
