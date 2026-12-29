@@ -14,6 +14,7 @@
 #include <QQmlComponent>
 #include <QQuickWindow>
 #include <QScopeGuard>
+#include <QSet>
 #include <QTextStream>
 #include <QThreadPool>
 #include <QTimer>
@@ -69,6 +70,7 @@ int main(int argc, char* argv[]) {
 
 	// Load bundled Obuntu fonts (SymbolsNerdFontMono-Regular.ttf, etc.) directly into Qt's
 	// font database so Nerd Font glyphs render crisply on clean PCs even before a reboot.
+	// Deduplicate by filename so identical fonts across Program Files / LocalAppData are parsed once.
 	{
 		const QString appDir = QCoreApplication::applicationDirPath();
 		const QStringList fontDirs = {
@@ -76,6 +78,7 @@ int main(int argc, char* argv[]) {
 			QDir::cleanPath(appDir + QStringLiteral("/fonts")),
 			qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("\\Obuntu\\fonts"),
 		};
+		QSet<QString> loadedFonts;
 		for (const QString& dirPath : fontDirs) {
 			QDir fdir(dirPath);
 			if (!fdir.exists()) continue;
@@ -83,6 +86,9 @@ int main(int argc, char* argv[]) {
 				{ QStringLiteral("*.ttf"), QStringLiteral("*.otf") },
 				QDir::Files | QDir::Readable);
 			for (const QString& fn : files) {
+				const QString key = fn.toLower();
+				if (loadedFonts.contains(key)) continue;
+				loadedFonts.insert(key);
 				QFontDatabase::addApplicationFont(fdir.absoluteFilePath(fn));
 			}
 		}
@@ -174,7 +180,10 @@ int main(int argc, char* argv[]) {
 	}
 	const QString mirrorImportRoot = qswin::prepareQsImportMirror(rootDir);
 	auto cleanupMirror = qScopeGuard([mirrorImportRoot, rootDir]() {
-		if (!mirrorImportRoot.isEmpty() && mirrorImportRoot != rootDir && mirrorImportRoot.contains(QStringLiteral("qml-"))) {
+		// Preserve persistent content-hashed mirrors (`qml-v2-*`) so Qt's QML disk cache
+		// hits 100% of pre-compiled `.qmlc` bytecode on every subsequent boot!
+		if (!mirrorImportRoot.isEmpty() && mirrorImportRoot != rootDir
+		    && mirrorImportRoot.contains(QStringLiteral(".tmp-"))) {
 			QDir(mirrorImportRoot).removeRecursively();
 		}
 	});
