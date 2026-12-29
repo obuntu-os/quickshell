@@ -5202,9 +5202,9 @@ void PanelWindow::setLayerNamespace(const QString& ns) {
 		                       || ns == QStringLiteral("obuntu-notify")
 		                       || ns == QStringLiteral("obuntu-bar"));
 		m_keepWarm = keepWarm;
-		// The launcher and the app grid are the two surfaces opened by a hotkey many times an hour and the
-		// heaviest to rebuild, so they stay warm for good; the rest may cool down after a long idle spell.
-		m_coolable = (ns != QStringLiteral("obuntu-launcher") && ns != QStringLiteral("obuntu-appgrid"));
+		// Keep the small Super+Space launcher warm for instant hotkey open; allow the heavy fullscreen
+		// App Center (obuntu-appgrid) and other panels to cool down and release D3D11 memory when idle.
+		m_coolable = (ns != QStringLiteral("obuntu-launcher"));
 		m_cooled = false;
 		setPersistentSceneGraph(keepWarm);
 		setPersistentGraphics(keepWarm);
